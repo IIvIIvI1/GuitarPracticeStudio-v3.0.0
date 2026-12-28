@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import threading
+import time
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -34,6 +35,7 @@ from core.peak_envelope import (
     estimate_initial_mp3_offset,
 )
 from core.pitch_shift import clamp_semitones, effective_pitch_for_role, pitch_shift
+from core.streaming import iter_stretched_chunks
 from core.sync_map import SyncMap, compute_timeline_sha256
 from core.synth_engine import SynthEngine, render_metronome_click, render_stick_click
 from core.time_stretch import (
@@ -75,6 +77,7 @@ class _TransportSignals(_QtObject):
     mp3_progress = _QtSignal(float)
     mp3_error = _QtSignal(str)
     peaks_ready = _QtSignal()  # C3.3: огибающая пиков MP3 посчитана в фоне
+    bank_error = _QtSignal(str)  # C3.5: банк .sf2 не загрузился — играет встроенный синтезатор
 
 
 class BuildState(Enum):
@@ -88,6 +91,9 @@ class BuildState(Enum):
 
 class Transport:
     """Транспорт: мгновенные изменения громкостей + точный отсчёт под метр + WSOLA + синхронизация курсора."""
+
+    # v3.0.0 (Stage 2 streaming): сколько секунд максимум ждём первый чанк в кольце.
+    STREAM_PREFILL_TIMEOUT = 0.8
 
     def __init__(
         self,
@@ -160,6 +166,11 @@ class Transport:
         )
         self._mp3_lock = threading.Lock()
         self._signals = _TransportSignals()
+        # C3.5: сбой загрузки банка .sf2 -> сигнал в UI (эмит из фонового потока сборки)
+        try:
+            setattr(self.synth, "on_bank_error", self._on_engine_bank_error)
+        except Exception:
+            pass
         setter = getattr(self.audio, "set_mp3_mixer", None)
         if callable(setter):
             try:
@@ -195,6 +206,17 @@ class Transport:
         self._mp3_loop_buf: np.ndarray | None = None
         self._mp3_loop_active: bool = False
         self._mp3_loop_state: tuple | None = None
+
+        # v3.0.0 (приоритет 6): Stage 2 streaming — фоновый писатель чанков в
+        # кольцевой буфер AudioOut (включается set_streaming_song_mode(True)).
+        self._streaming_song: bool = False
+        self._stream_thread: threading.Thread | None = None
+        self._stream_stop: threading.Event | None = None
+
+        # E2 (v3.0.0): Wait Mode — пошаговый режим (музыка ждёт правильную ноту)
+        self._wait_mode: bool = False
+        self._wait_sample: int | None = None
+        self._waiting: bool = False
 
         self.session = PracticeSession(
             started_at=datetime.now(timezone.utc).astimezone(),
@@ -254,6 +276,17 @@ class Transport:
 
     def set_sync_offset_ms(self, ms: int) -> None:
         self.sync_offset_ms = int(ms)
+
+    # --- E1 (v3.0.0): задержка входа AudioIn (только OffsetConfig.input_offset_ms) ---
+
+    @property
+    def input_offset_ms(self) -> int:
+        """E1: input_offset_ms (медиана Quick Ping Check); без ограничений, знак не инвертируется."""
+        return int(self._offsets.input_offset_ms)
+
+    def set_input_offset_ms(self, ms: int) -> None:
+        """E1: сохраняет input_offset_ms в OffsetConfig (sync_offset_ms и mp3_offset_ms не трогает)."""
+        self._offsets.input_offset_ms = int(ms)
 
     # --- C1: MP3/WAV (привязка, фоновое декодирование, баланс) ---
 
@@ -339,6 +372,18 @@ class Transport:
     def peaks_ready(self):
         """Qt-сигнал peaks_ready() — фоновая огибающая пиков MP3 готова."""
         return self._signals.peaks_ready
+
+    @property
+    def bank_error(self):
+        """C3.5: Qt-сигнал bank_error(str) — банк .sf2 не загрузился, играет встроенный синтезатор."""
+        return self._signals.bank_error
+
+    def _on_engine_bank_error(self, payload) -> None:
+        """C3.5: колбэк SynthEngine из фонового потока -> Qt-сигнал в UI."""
+        try:
+            self._signals.bank_error.emit(str(payload))
+        except Exception:
+            pass
 
     @property
     def tab_peak_envelope(self) -> PeakEnvelope | None:
@@ -1209,6 +1254,15 @@ class Transport:
                 pass
         # C1: снимаем аффинный снимок MP3 в AudioOut (буфер уже освобождён)
         self._publish_mp3_state()
+        # v3.0.0: смена песни/сброс кэша — выключаем потоковый режим и писателя
+        self._stop_streaming_writer()
+        # E2 (v3.0.0): Wait Mode — сброс ожидания и точки остановки
+        self.clear_wait_point()
+        try:
+            if audio is not None and audio.streaming_mode:
+                audio.set_streaming_mode(False)
+        except Exception:
+            pass
         gc.collect()
 
     @property
@@ -1248,7 +1302,20 @@ class Transport:
             return self._play_start_sample
         in_pre, pos, loops = self.audio.get_smooth_playback_state()
         self.session.loops_run = loops
-        return self._play_start_sample if in_pre else int(pos)
+        real = self._play_start_sample if in_pre else int(pos)
+        # E2 (v3.0.0): Wait Mode — при достижении точки ожидания замораживаем позицию
+        # и просим AudioOut писать тишину (курсоры в колбэке не двигаются).
+        if self._wait_mode and not self._waiting and self._wait_sample is not None and not in_pre:
+            if real >= int(self._wait_sample):
+                self._waiting = True
+                try:
+                    self.audio.set_waiting(True)
+                except Exception:
+                    pass
+                return int(self._wait_sample)
+        if self._waiting:
+            return int(self._wait_sample if self._wait_sample is not None else real)
+        return real
 
     @property
     def visual_sample_pos(self) -> int:
@@ -1636,6 +1703,19 @@ class Transport:
             return
         clamped = max(0, min(int(target_sample), total - 1))
         self._play_start_sample = clamped
+        # E2 (v3.0.0): Wait Mode — seek снимает ожидание и старую точку остановки
+        self.clear_wait_point()
+        # v3.0.0: в потоковом режиме кольцо не умеет прыгать — seek во время игры
+        # останавливает звук (следующий play() снова пойдёт потоковым путём).
+        if self._is_streaming_active():
+            self._stop_streaming_writer()
+            try:
+                self.audio.set_streaming_mode(False)
+            except Exception:
+                pass
+            self._is_playing = False
+            self.audio.stop()
+            return
         if self.loop is not None and (clamped < self.loop.start_sample or clamped >= self.loop.end_sample):
             self.loop = LoopRegion(0, total, self.current_speed_factor, 0.05, 0)
             self._play_start_sample = clamped
@@ -1668,12 +1748,25 @@ class Transport:
 
         actual_start = self._play_start_sample if (not is_loop and start_s <= self._play_start_sample < end_s) else start_s
 
+        # E2 (v3.0.0): Wait Mode — точка ожидания из «прошлого» сбрасывается
+        if self._wait_sample is not None and int(actual_start) > int(self._wait_sample):
+            self.clear_wait_point()
+
         plan = self._count_in_plan(song, actual_start, spd)
         preroll_buf = self._build_count_in_buffer(song, plan, spd, allow_wsola_compute=False)
 
         pitch = int(self._pitch_semitones)
         ratio = self._pitch_ratio()
         combined = max(0.10, float(spd) * ratio)
+
+        # v3.0.0 (приоритет 6): Stage 2 streaming. Полный трек с замедлением или
+        # транспонированием играет из кольцевого буфера (чанки по 8 с): весь
+        # буфер песни в RAM не собирается. В этом режиме молчат MP3 и отсчёт,
+        # поэтому при привязанном MP3 / включённом count-in — прежний путь.
+        if self._can_stream_song(is_loop, pitch, spd, int(preroll_buf.shape[0])):
+            if self._start_streaming_play(actual_start, end_s, spd, pitch):
+                return
+
         loop_built = False
         mp3_loop = None
         if is_loop and (pitch != 0 or abs(spd - 1.0) > 1e-3):
@@ -1720,4 +1813,259 @@ class Transport:
         if self._is_playing:
             self._play_start_sample = self.audible_sample_pos
         self._is_playing = False
+        # E2 (v3.0.0): Wait Mode — стоп снимает ожидание и точку остановки
+        self.clear_wait_point()
+        # v3.0.0: останавливаем потокового писателя и выключаем кольцевой режим
+        self._stop_streaming_writer()
+        try:
+            if self.audio.streaming_mode:
+                self.audio.set_streaming_mode(False)
+        except Exception:
+            pass
         self.audio.stop()
+
+    # --- v3.0.0 (приоритет 6): Stage 2 streaming — архитектурный шов -------------
+
+    def set_streaming_song_mode(self, enabled: bool) -> None:
+        """Включает/выключает потоковую подачу всей песни (Stage 2 streaming).
+
+        Как работает (v3.0.0):
+          • play() при включённом режиме, полном треке (не петля), без MP3 и без
+            отсчёта, если есть замедление (speed != 1.0) или транспонирование
+            (pitch_semitones != 0), идёт потоковым путём: кольцевой буфер
+            AudioOut (8 с ≈ 3 МБ) + фоновый писатель чанков
+            core.streaming.iter_stretched_chunks (чанки по 8 с);
+          • память: ≈ чанк + кольцо вместо полного буфера песни (~115 МБ);
+          • поколения: писатель привязан к `_build_gen` (= `_synth_gen`) — любая
+            новая сборка, stop(), seek_to_sample(), release_buffers() или
+            set_pitch() увеличивают `_build_gen`, и писатель выходит сам
+            (плюс threading.Event для мгновенной остановки);
+          • аудио-колбэк остаётся zero-alloc: читает только готовое кольцо
+            (AudioOut._fill_streaming — срезы + np.copyto/np.clip);
+          • MP3 и отсчёт (preroll) в потоковом режиме не участвуют: при
+            привязанном MP3 или ненулевом count-in play() идёт прежним путём;
+          • петли (is_loop) всегда идут прежним путём — лимит
+            MAX_STRETCH_SECONDS = 30.0 не менялся.
+        По умолчанию выключено (поведение play() байт-в-байт прежнее).
+        """
+        self._streaming_song = bool(enabled)
+        if not enabled:
+            self._stop_streaming_writer()
+            try:
+                self.audio.set_streaming_mode(False)
+            except Exception:
+                pass
+
+    @property
+    def streaming_song(self) -> bool:
+        """True, если включён потоковый режим всей песни (Stage 2 streaming)."""
+        return bool(getattr(self, "_streaming_song", False))
+
+    def _is_streaming_active(self) -> bool:
+        """Идёт ли прямо сейчас потоковое воспроизведение (кольцо + писатель)."""
+        if self._stream_thread is not None and self._stream_thread.is_alive():
+            return True
+        try:
+            return bool(self.audio.streaming_mode)
+        except Exception:
+            return False
+
+    def _stop_streaming_writer(self) -> None:
+        """Мгновенно останавливает фоновый писатель чанков (идемпотентно)."""
+        evt = self._stream_stop
+        if evt is not None:
+            try:
+                evt.set()
+            except Exception:
+                pass
+        thr = self._stream_thread
+        if thr is not None and thr.is_alive():
+            try:
+                thr.join(timeout=0.2)
+            except Exception:
+                pass
+        self._stream_thread = None
+        self._stream_stop = None
+
+    def _can_stream_song(self, is_loop: bool, pitch: int, spd: float, preroll_len: int) -> bool:
+        """Условия потокового пути в play() (см. set_streaming_song_mode)."""
+        if not self.streaming_song:
+            return False
+        if self._wait_mode:
+            return False  # E2: Wait Mode не работает в потоковом режиме
+        if is_loop:
+            return False
+        if preroll_len > 0:
+            return False
+        if self.mp3_available or self._mp3_buf is not None:
+            return False
+        if not self._track_buffers_1x:
+            return False
+        return abs(float(spd) - 1.0) > 1e-3 or int(pitch) != 0
+
+    def _start_streaming_play(self, start_s: int, end_s: int, spd: float, pitch: int) -> bool:
+        """Запуск потокового воспроизведения [start_s, end_s) (полный трек, не петля)."""
+        gen = self._build_gen
+        try:
+            self.audio.set_prepared_audio(
+                preroll_buf=np.zeros((0, 2), dtype=np.float32),
+                track_bufs=[],
+                track_gains=[],
+                is_loop=False,
+                orig_start_sample=int(start_s),
+                orig_span_samples=max(1, int(end_s) - int(start_s)),
+                speed_factor=float(spd),
+                target_orig_sample=None,
+                metro_buf=None,
+                preroll_each_loop=False,
+            )
+            self.audio.set_streaming_mode(True)
+        except Exception:
+            try:
+                self.audio.set_streaming_mode(False)
+            except Exception:
+                pass
+            return False
+
+        self._preroll_total_samples = 0
+        self._publish_preroll_state(EMPTY_PLAN)
+        self._play_start_sample = int(start_s)
+        self.audio.metro_gain = 0.0 if self.metro_mode == "off" else self.metro_volume
+        self._start_streaming_writer(int(start_s), int(end_s), float(spd), int(pitch), gen)
+        # Предзаливка: первый чанк WSOLA считается 0.2–0.5 с — ждём первые кадры
+        # в кольце (не дольше STREAM_PREFILL_TIMEOUT), чтобы звук пошёл без паузы.
+        try:
+            ring_frames = int(getattr(self.audio, "STREAM_RING_FRAMES", 48000 * 8))
+            block = int(getattr(self.audio, "blocksize", 1024) or 1024)
+            need_free = ring_frames - block * 2
+            deadline = time.perf_counter() + float(self.STREAM_PREFILL_TIMEOUT)
+            while time.perf_counter() < deadline:
+                if int(self.audio.streaming_free_frames()) <= need_free:
+                    break
+                time.sleep(0.01)
+        except Exception:
+            pass
+        self.audio.start()
+        self._is_playing = True
+        return True
+
+    def _start_streaming_writer(
+        self, start_s: int, end_s: int, spd: float, pitch: int, gen: int
+    ) -> None:
+        """Фоновый писатель: iter_stretched_chunks → audio.append_audio (backpressure).
+
+        Отмена: self._build_gen != gen (новая сборка/stop/seek/release_buffers)
+        или self._stream_stop.set(). В аудио-колбэк ничего не добавляется —
+        колбэк читает только готовое кольцо (zero-alloc).
+        """
+        tracks = [b for b in self._track_buffers_1x if b is not None and getattr(b, "size", 0)]
+        if not tracks:
+            return
+        self._stop_streaming_writer()
+        stop_evt = threading.Event()
+        self._stream_stop = stop_evt
+        sr = self._sample_rate()
+        gains = self._compute_effective_gains()
+        ring_frames = int(getattr(self.audio, "STREAM_RING_FRAMES", 48000 * 8))
+        block = int(getattr(self.audio, "blocksize", 1024) or 1024)
+        # Порог backpressure: не пишем, пока свободного места меньше четверти кольца
+        # (минимум — 2 блока), чтобы писатель не крутился вхолостую.
+        threshold = max(block * 2, ring_frames // 4)
+
+        def _cancelled() -> bool:
+            return stop_evt.is_set() or self._build_gen != gen
+
+        def _worker():
+            try:
+                for chunk in iter_stretched_chunks(
+                    tracks,
+                    speed=spd,
+                    pitch_semitones=pitch,
+                    sample_rate=sr,
+                    gains=gains,
+                    start_frame=start_s,
+                    end_frame=end_s,
+                    is_cancelled=_cancelled,
+                ):
+                    if _cancelled():
+                        return
+                    n = int(chunk.shape[0])
+                    off = 0
+                    while off < n:
+                        if _cancelled():
+                            return
+                        try:
+                            free = int(self.audio.streaming_free_frames())
+                        except Exception:
+                            return
+                        if free < threshold:
+                            time.sleep(0.01)
+                            continue
+                        written = int(self.audio.append_audio(chunk[off : off + free], eof=False))
+                        if written <= 0:
+                            time.sleep(0.005)
+                            continue
+                        off += written
+                if not _cancelled():
+                    # Конец потока: кольцо доиграет, и колбэк сам остановится.
+                    self.audio.append_audio(np.zeros((0, 2), dtype=np.float32), eof=True)
+            except Exception:
+                pass
+
+        self._stream_thread = threading.Thread(target=_worker, daemon=True)
+        self._stream_thread.start()
+
+    # --- E2 (v3.0.0): Wait Mode (пошаговый режим) --------------------------------
+
+    @property
+    def wait_mode(self) -> bool:
+        """True, если включён пошаговый режим (музыка ждёт правильную ноту)."""
+        return bool(getattr(self, "_wait_mode", False))
+
+    def set_wait_mode(self, enabled: bool) -> None:
+        """Вкл/выкл Wait Mode; при выключении снимает ожидание и точку остановки."""
+        self._wait_mode = bool(enabled)
+        if not self._wait_mode:
+            self.clear_wait_point()
+
+    @property
+    def waiting(self) -> bool:
+        """True, пока транспорт стоит в точке ожидания и ждёт правильную ноту."""
+        return bool(getattr(self, "_waiting", False))
+
+    @property
+    def wait_sample(self):
+        """Точка остановки в сэмплах Song (None — ожидание выключено)."""
+        return getattr(self, "_wait_sample", None)
+
+    def set_wait_point(self, sample) -> None:
+        """Установить точку остановки (сэмпл Song): по достижении — тишина и ожидание."""
+        try:
+            self._wait_sample = int(sample)
+        except (TypeError, ValueError):
+            self._wait_sample = None
+
+    def clear_wait_point(self) -> None:
+        """Сбросить точку ожидания и снять «ожидание» (музыка играет дальше)."""
+        self._wait_sample = None
+        self._waiting = False
+        try:
+            self.audio.set_waiting(False)
+        except Exception:
+            pass
+
+    def resume_from_wait(self) -> bool:
+        """Продолжить воспроизведение после ожидания. True, если транспорт ждал.
+
+        Пройденная точка ожидания сбрасывается (иначе на той же позиции транспорт
+        тут же «застыл» бы снова); следующую точку ставит set_wait_point().
+        """
+        if not self._waiting:
+            return False
+        self._waiting = False
+        self._wait_sample = None
+        try:
+            self.audio.set_waiting(False)
+        except Exception:
+            pass
+        return True

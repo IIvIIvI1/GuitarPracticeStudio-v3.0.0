@@ -333,17 +333,21 @@ class Mp3LoaderTests(unittest.TestCase):
         self.assertEqual(res.error_key, "")
 
     def test_resample_numpy_only(self):
+        """v3.0.0: librosa в ресемплинге не используется.
+
+        scipy разрешена (ленивый importlib-импорт scipy.signal.resample_poly в
+        core/time_stretch.py, с fallback на numba/numpy), поэтому проверяется
+        только отсутствие тяжёлой librosa в горячем пути ресемплинга.
+        """
         for rel in ("core/mp3_loader.py", "core/time_stretch.py"):
             with open(os.path.join(ROOT, rel), "r", encoding="utf-8") as f:
                 source = f.read()
             self.assertIsNone(
-                re.search(r"^\s*(import|from)\s+scipy", source, re.MULTILINE),
-                "scipy запрещён в {0}".format(rel),
-            )
-            self.assertIsNone(
                 re.search(r"^\s*(import|from)\s+librosa", source, re.MULTILINE),
                 "librosa запрещён в {0}".format(rel),
             )
+            self.assertNotIn("import librosa", source)
+            self.assertNotIn("from librosa", source)
 
 
 if __name__ == "__main__":

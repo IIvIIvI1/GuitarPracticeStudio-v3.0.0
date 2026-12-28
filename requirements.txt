@@ -3,5 +3,21 @@ numpy>=1.26.0
 sounddevice>=0.4.6
 soundfile>=0.12.1
 audiotsm>=0.1.2
+numba>=0.60
+scipy>=1.11
+pyrubberband>=0.4
 PyGuitarPro>=0.9.3
 tinysoundfont>=0.1.0
+
+# --- E1 (AudioIn) / E2 (Feedback): что где -------------------------------------
+# E1 (AudioIn): новых зависимостей НЕ требуется — захват входа (USB-интерфейс /
+# микрофон) через sounddevice (уже выше), ресемплинг — core/time_stretch.py.
+# E2 (Feedback Mode): по решению пользователя — ВАРИАНТ B, librosa
+# (librosa.yin / onset_strength / chroma_cqt / sequence.dtw). librosa идёт
+# ТОЛЬКО в pro-профиль (requirements-pro.txt), в light-профиль НЕ входит
+# и в этом базовом файле её нет.
+#
+# scipy в core/time_stretch.resample_linear — ОПЦИЯ (по умолчанию выкл.:
+# GPS_SCIPY_LINEAR=1 или set_scipy_linear_enabled(True)); в resample_to_rate
+# (пересчёт частоты MP3/WAV) scipy работает по умолчанию.
+

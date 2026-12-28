@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sounddevice as sd
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QComboBox,
@@ -12,11 +12,19 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QSlider,
     QVBoxLayout,
 )
 
+from core.audio_in import (
+    DEFAULT_GATE_DB,
+    PING_CLICKS,
+    AudioIn,
+    list_input_devices,
+)
 from storage.app_storage import AppStorage
 from ui.icons import icon
+from ui.widgets.vu_meter_widget import VuMeterWidget
 
 
 def list_audio_outputs() -> list[tuple[str, str, int]]:
@@ -42,12 +50,20 @@ def list_audio_outputs() -> list[tuple[str, str, int]]:
 class SettingsDialog(QDialog):
     """Окно настроек аудиовыхода и слота пользовательского банка .sf2."""
 
-    def __init__(self, storage: AppStorage, current_cfg: dict, parent=None) -> None:
+    def __init__(self, storage: AppStorage, current_cfg: dict, parent=None, audio_in: AudioIn | None = None) -> None:
         super().__init__(parent)
         self.storage = storage
         self.current_cfg = dict(current_cfg)
         self.selected_device: tuple[str, str, int] | None = None
         self.installed_bank_path: str | None = None
+
+        # E1: вход AudioIn (создаём свой, если не передан) + настройки входа
+        self._input_cfg = self.storage.load_input_settings()
+        self.audio_in = audio_in if audio_in is not None else AudioIn(gate_db=self._input_cfg["input_noise_gate_db"])
+        self._input_device_name = str(self._input_cfg.get("input_device", "") or "")
+        self._input_offset_ms = int(self._input_cfg.get("input_offset_ms", 0) or 0)
+        self._ping_saved = False
+        self._ping_was_active = False
 
         self.setWindowTitle("Настройки звука и банка инструментов")
         self.setMinimumWidth(560)
@@ -55,6 +71,11 @@ class SettingsDialog(QDialog):
             self.setStyleSheet(parent.styleSheet())
 
         self._build_ui()
+
+        # E1: опрос VU-метра и статуса Quick Ping Check (только пока окно открыто)
+        self._input_timer = QTimer(self)
+        self._input_timer.setInterval(50)
+        self._input_timer.timeout.connect(self._tick_input)
 
     @staticmethod
     def _repolish(widget) -> None:
@@ -107,6 +128,70 @@ class SettingsDialog(QDialog):
         hint_a.setWordWrap(True)
         al.addWidget(hint_a)
         lay.addWidget(card_audio)
+
+        # Секция 1.5 (E1): вход AudioIn — устройство, VU-метр, Noise Gate, Quick Ping Check
+        card_in = QFrame()
+        card_in.setProperty("class", "Card")
+        il = QVBoxLayout(card_in)
+        il.setContentsMargins(14, 12, 14, 12)
+        il.setSpacing(8)
+
+        il.addLayout(self._section_header("mic", "Вход (AudioIn / микрофон)"))
+
+        self.in_combo = QComboBox()
+        self.in_combo.addItem("По умолчанию", "")
+        sel_in = 0
+        for i, dev in enumerate(list_input_devices(), start=1):
+            self.in_combo.addItem(
+                f"{dev.name}  [{dev.default_samplerate} Гц · {dev.channels} кан.]", dev.name
+            )
+            if self._input_device_name and self._input_device_name.lower() in dev.name.lower():
+                sel_in = i
+        self.in_combo.setCurrentIndex(sel_in)
+        self.in_combo.currentIndexChanged.connect(self._on_input_device_changed)
+        il.addWidget(self.in_combo)
+
+        self.vu_meter = VuMeterWidget()
+        il.addWidget(self.vu_meter)
+
+        gate_row = QHBoxLayout()
+        gate_row.setSpacing(8)
+        gate_row.addWidget(QLabel("Noise Gate:"))
+        self.gate_slider = QSlider(Qt.Horizontal)
+        self.gate_slider.setRange(-70, -10)
+        self.gate_slider.setValue(
+            int(round(float(self._input_cfg.get("input_noise_gate_db", DEFAULT_GATE_DB))))
+        )
+        self.gate_slider.setFixedWidth(180)
+        self.gate_slider.valueChanged.connect(self._on_gate_changed)
+        gate_row.addWidget(self.gate_slider)
+        self.gate_lbl = QLabel(f"{self.gate_slider.value()} дБ")
+        gate_row.addWidget(self.gate_lbl)
+        gate_row.addStretch(1)
+        il.addLayout(gate_row)
+
+        ping_row = QHBoxLayout()
+        ping_row.setSpacing(8)
+        self.ping_btn = QPushButton("Quick Ping Check")
+        self.ping_btn.setToolTip(
+            "Нажмите и играйте ровные ноты в такт кликам (≈5 с).\n"
+            "Задержка входа = медиана отклонений."
+        )
+        self.ping_btn.clicked.connect(self._on_ping_clicked)
+        ping_row.addWidget(self.ping_btn)
+        self.ping_lbl = QLabel(self._offset_text())
+        self.ping_lbl.setProperty("class", "Muted")
+        ping_row.addWidget(self.ping_lbl)
+        ping_row.addStretch(1)
+        il.addLayout(ping_row)
+
+        self.input_hint = QLabel(
+            "Задержка входа (input_offset_ms) хранится отдельно от сдвига курсора и сдвига MP3."
+        )
+        self.input_hint.setProperty("class", "Muted")
+        self.input_hint.setWordWrap(True)
+        il.addWidget(self.input_hint)
+        lay.addWidget(card_in)
 
         # Секция 2: свой банк .sf2
         card_bank = QFrame()
@@ -171,4 +256,107 @@ class SettingsDialog(QDialog):
 
     def _on_apply(self) -> None:
         self.selected_device = self.out_combo.currentData()
+        self._save_input()
         self.accept()
+
+    # --- E1: вход AudioIn (VU-метр, Noise Gate, Quick Ping Check) ---
+
+    def _offset_text(self) -> str:
+        return f"input_offset_ms: {int(self._input_offset_ms):+d} мс"
+
+    def _save_input(self) -> None:
+        try:
+            self.storage.save_input_settings(
+                self._input_device_name, float(self.gate_slider.value()), self._input_offset_ms
+            )
+        except Exception:
+            pass
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._start_input()
+        self._input_timer.start()
+
+    def closeEvent(self, event) -> None:
+        self._stop_input()
+        super().closeEvent(event)
+
+    def done(self, result) -> None:
+        self._stop_input()
+        super().done(result)
+
+    def _start_input(self) -> None:
+        ai = self.audio_in
+        if ai.is_running:
+            self._input_timer.start()
+            return
+        if not ai.start(self._input_device_name, self.gate_slider.value()):
+            self.ping_lbl.setText(f"Вход недоступен: {ai.error or 'нет устройства'}")
+            return
+        ai.set_gate_db(float(self.gate_slider.value()))
+        self._input_timer.start()
+
+    def _stop_input(self) -> None:
+        try:
+            self._input_timer.stop()
+        except Exception:
+            pass
+        try:
+            self.audio_in.stop()
+        except Exception:
+            pass
+        try:
+            self.vu_meter.reset()
+        except Exception:
+            pass
+
+    def _on_input_device_changed(self, _idx: int) -> None:
+        self._input_device_name = str(self.in_combo.currentData() or "")
+        self._stop_input()
+        self._start_input()
+        self._save_input()
+
+    def _on_gate_changed(self, value: int) -> None:
+        self.gate_lbl.setText(f"{int(value)} дБ")
+        self.audio_in.set_gate_db(float(value))
+        self._save_input()
+
+    def _on_ping_clicked(self) -> None:
+        ai = self.audio_in
+        if ai.ping_active:
+            ai.cancel_ping_check()
+            self.ping_btn.setText("Quick Ping Check")
+            return
+        if not ai.is_running:
+            self._start_input()
+        self._ping_saved = False
+        if ai.start_ping_check(PING_CLICKS):
+            self.ping_btn.setText("Отмена")
+            self.ping_lbl.setText("Играйте ровные ноты в такт кликам…")
+        else:
+            self.ping_btn.setText("Quick Ping Check")
+            self.ping_lbl.setText("Не удалось запустить проверку (вход недоступен)")
+
+    def _tick_input(self) -> None:
+        ai = self.audio_in
+        try:
+            self.vu_meter.set_level(ai.level_db, ai.peak_db, ai.gate_open, ai.clip)
+        except Exception:
+            pass
+        if ai.ping_active:
+            self.ping_btn.setText(f"Отмена ({int(ai.ping_progress * 100)}%)")
+            return
+        self.ping_btn.setText("Quick Ping Check")
+        res = ai.ping_result
+        if res is not None and not self._ping_saved:
+            self._ping_saved = True
+            if res.ok:
+                self._input_offset_ms = int(res.input_offset_ms)
+                self.ping_lbl.setText(
+                    f"{self._offset_text()}  (найдено {res.found}/{res.clicks}, разброс {res.spread_ms:.0f} мс)"
+                )
+                self._save_input()
+            else:
+                self.ping_lbl.setText(
+                    f"Мало нот: найдено {res.found}/{res.clicks} — попробуйте ещё раз"
+                )

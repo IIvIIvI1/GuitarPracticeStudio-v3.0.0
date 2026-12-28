@@ -88,6 +88,23 @@ class AudioOut:
         self._is_running: bool = False
         self._lifecycle_lock = threading.RLock()
 
+        # v3.0.0 (приоритет 6, Stage 2 streaming): потоковая подача буферов.
+        # Кольцо выделяется в set_streaming_mode (вне колбэка), в аудио-колбэке —
+        # только срезы и np.copyto/np.clip (zero-alloc, как и раньше).
+        self._stream_mode: bool = False
+        self._ring: np.ndarray | None = None
+        self._ring_w: int = 0
+        self._ring_r: int = 0
+        self._ring_frames: int = 0
+        self._ring_eof: bool = False
+        # Монотонный счётчик выданных кадров (для позиции в потоковом режиме).
+        self._stream_frames_out: int = 0
+
+        # E2 (v3.0.0): Wait Mode — «пауза в точке X» без остановки потока.
+        # Флаг читается в аудио-колбэке как обычный bool (атомарное присваивание),
+        # при True колбэк пишет тишину и НЕ двигает курсоры (zero-alloc).
+        self._waiting: bool = False
+
     @property
     def is_running(self) -> bool:
         return self._is_running
@@ -105,6 +122,119 @@ class AudioOut:
     def set_track_gains(self, gains: list[float]) -> None:
         """Мгновенно обновляет громкости всех дорожек без пересборки буферов."""
         self._track_gains = [float(g) for g in gains]
+
+    # --- E2 (v3.0.0): Wait Mode ---
+
+    def set_waiting(self, waiting: bool) -> None:
+        """Атомарно включает/выключает «ожидание» в аудио-колбэке (тишина, курсоры стоят)."""
+        self._waiting = bool(waiting)
+
+    @property
+    def waiting(self) -> bool:
+        return bool(self._waiting)
+
+    # --- v3.0.0 (приоритет 6): потоковая выдача (Stage 2 streaming) ---
+
+    # 8 секунд стерео float32 ≈ 3 МБ — кольцо живёт вместо полного буфера песни.
+    STREAM_RING_FRAMES = 48000 * 8
+
+    def set_streaming_mode(self, enabled: bool, capacity_frames: int = STREAM_RING_FRAMES) -> None:
+        """Вкл/выкл потоковую выдачу из кольцевого буфера.
+
+        Память под кольцо выделяется здесь (вне аудио-колбэка). В потоковом
+        режиме колбэк читает только кольцо (срезы + np.copyto/np.clip) и не
+        трогает preroll/MP3/дорожки — это и есть «Stage 2 streaming».
+        """
+        with self._lock:
+            self._stream_mode = bool(enabled)
+            self._ring_w = 0
+            self._ring_r = 0
+            self._ring_frames = 0
+            self._ring_eof = False
+            self._stream_frames_out = 0
+            if self._stream_mode:
+                cap = max(int(capacity_frames), self.blocksize * 4)
+                if self._ring is None or self._ring.shape[0] != cap:
+                    self._ring = np.zeros((cap, 2), dtype=np.float32)
+            else:
+                self._ring = None
+
+    @property
+    def streaming_mode(self) -> bool:
+        return bool(self._stream_mode)
+
+    def streaming_free_frames(self) -> int:
+        """Сколько кадров ещё можно дописать в кольцо (backpressure для писателя)."""
+        with self._lock:
+            if self._ring is None:
+                return 0
+            return int(self._ring.shape[0]) - int(self._ring_frames)
+
+    def append_audio(self, chunk: np.ndarray, eof: bool = False) -> int:
+        """Потоковая подача готового буфера в кольцо (вызывается НЕ из колбэка).
+
+        Возвращает число реально записанных кадров: если кольцо заполнено,
+        остаток нужно повторить позже (см. streaming_free_frames()). eof=True
+        помечает конец потока: когда кольцо опустеет, звук остановится сам.
+        """
+        data = np.asarray(chunk, dtype=np.float32)
+        if data.ndim == 1:
+            data = data.reshape(-1, 1)
+        with self._lock:
+            ring = self._ring
+            if ring is None or not self._stream_mode:
+                return 0
+            cap = int(ring.shape[0])
+            free = cap - int(self._ring_frames)
+            n = min(int(data.shape[0]), free)
+            if n <= 0:
+                if eof:
+                    self._ring_eof = True
+                return 0
+            ch = min(int(ring.shape[1]), int(data.shape[1]))
+            first = min(n, cap - self._ring_w)
+            ring[self._ring_w : self._ring_w + first, :ch] = data[:first, :ch]
+            rest = n - first
+            if rest > 0:
+                ring[0:rest, :ch] = data[first:n, :ch]
+            self._ring_w = (self._ring_w + n) % cap
+            self._ring_frames += n
+            if eof:
+                self._ring_eof = True
+            return n
+
+    def streaming_clear(self) -> None:
+        """Сброс кольца (seek/стоп в потоковом режиме)."""
+        with self._lock:
+            self._ring_w = 0
+            self._ring_r = 0
+            self._ring_frames = 0
+            self._ring_eof = False
+
+    def _fill_streaming(self, outdata: np.ndarray, frames: int) -> None:
+        """Zero-alloc чтение кольца в аудио-колбэке (без аллокаций и без tanh-копий)."""
+        outdata.fill(0.0)
+        ring = self._ring
+        if ring is None:
+            return
+        take = min(int(frames), int(self._ring_frames))
+        if take <= 0:
+            if self._ring_eof:
+                self._is_running = False
+            return
+        cap = int(ring.shape[0])
+        first = min(take, cap - self._ring_r)
+        np.copyto(outdata[:first], ring[self._ring_r : self._ring_r + first])
+        rest = take - first
+        if rest > 0:
+            np.copyto(outdata[first:take], ring[0:rest])
+        np.clip(outdata[:take], -1.0, 1.0, out=outdata[:take])
+        self._ring_r = (self._ring_r + take) % cap
+        self._ring_frames -= take
+        self._stream_frames_out += take
+        self._anchor_in_preroll = False
+        self._anchor_cursor = self._ring_r
+        self._anchor_perf = time.perf_counter()
 
     # --- C1: MP3 (владелец буфера и микшера — Transport) ---
 
@@ -218,11 +348,22 @@ class AudioOut:
             outdata.fill(0.0)
             return
 
+        # E2 (v3.0.0): Wait Mode — ждём правильную ноту: тишина, курсоры не двигаются.
+        # Только чтение bool + fill(0.0) — без аллокаций и без блокировок.
+        if self._waiting:
+            outdata.fill(0.0)
+            return
+
         if not self._lock.acquire(blocking=False):
             outdata.fill(0.0)
             return
 
         try:
+            # v3.0.0 (приоритет 6): потоковый режим — читаем только кольцо.
+            if self._stream_mode and self._ring is not None:
+                self._fill_streaming(outdata, frames)
+                return
+
             filled = 0
             pre = self._preroll_buf
             pre_len = pre.shape[0]
@@ -320,6 +461,15 @@ class AudioOut:
             return False, orig_pos, self.loops_completed
 
         dt = max(0.0, time.perf_counter() - self._anchor_perf) if self._anchor_perf > 0 else 0.0
+
+        if self._stream_mode and self._ring is not None:
+            # Потоковый режим: позиция = монотонный счётчик выданных кадров
+            # (кольцо заворачивается, поэтому индекс чтения для позиции не годится).
+            extra = min(int(self.blocksize * 1.25), int(round(dt * self.sample_rate)))
+            frames_out = max(0, int(self._stream_frames_out) + extra - self.hw_latency_samples)
+            orig = self._orig_start_sample + int(round(frames_out * float(self._speed_factor)))
+            orig = min(orig, self._orig_start_sample + self._orig_span_samples)
+            return False, orig, self.loops_completed
         extra = min(int(self.blocksize * 1.25), int(round(dt * self.sample_rate)))
 
         if self._anchor_in_preroll:

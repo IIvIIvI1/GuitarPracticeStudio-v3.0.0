@@ -164,6 +164,26 @@ class ScrollTrackWidget(QWidget):
             self._str_glow_brush.append(QBrush(grad))
             self._str_hl_pen.append(QPen(QColor(r, g, b, 150), 1.5))
 
+        # --- E2 (v3.0.0): оверлей статусов Feedback Mode (диагностика, не геймплей) ---
+        self._fb_enabled: bool = False
+        self._fb_by_key: dict = {}
+        self._fb_items: list = []
+        self._c_fb_err = QColor("#fb7185")
+        self._c_fb_ok = QColor("#10b981")
+        self._c_fb_missed = QColor("#7a6f65")
+        self._brush_fb_early = QBrush(QColor(251, 113, 133, 95))
+        self._brush_fb_late = QBrush(QColor(251, 113, 133, 95))
+        self._brush_fb_ok = QBrush(QColor(16, 185, 129, 95))
+        self._brush_fb_missed = QBrush(QColor(122, 111, 101, 120))
+        self._pen_fb_early = QPen(self._c_fb_err, 1.8)
+        self._pen_fb_late = QPen(self._c_fb_err, 1.8)
+        self._pen_fb_ok = QPen(self._c_fb_ok, 2.0)
+        self._pen_fb_cross = QPen(self._c_fb_err, 2.2)
+        self._pen_fb_missed = QPen(self._c_fb_missed, 1.6)
+        # E2 (v3.0.0): Wait Mode — жёлтая рамка «следующая нота» (не путать со статусами)
+        self._wait_note: tuple | None = None
+        self._pen_wait_note = QPen(QColor("#fbbf24"), 2.4)
+
         # Активные струны под курсором (обновляются в set_position/set_window)
         self._active_strings: tuple = ()
         self._prev_active_strings: tuple = ()
@@ -302,6 +322,98 @@ class ScrollTrackWidget(QWidget):
         if not active_rect.isEmpty():
             rect = rect.united(active_rect)
         self.update(rect)
+
+    # --- E2 (v3.0.0): оверлей статусов Feedback Mode ---
+
+    # --- E2 (v3.0.0): Wait Mode — «следующая нота» (жёлтая рамка) ---
+
+    def set_wait_note(self, beat: float, string: int, fret: int) -> None:
+        """Подсветить ноту, которую пользователь должен сыграть в Wait Mode."""
+        try:
+            key = (round(float(beat), 2), int(string), int(fret))
+        except (TypeError, ValueError):
+            return
+        if self._wait_note == key:
+            return
+        self._wait_note = key
+        self.update()
+
+    def clear_wait_note(self) -> None:
+        if self._wait_note is None:
+            return
+        self._wait_note = None
+        self.update()
+
+    def wait_note(self):
+        return self._wait_note
+
+    def set_feedback_enabled(self, enabled: bool) -> None:
+        """Вкл/выкл оверлей ошибок (при False дорожка рисуется как раньше)."""
+        enabled = bool(enabled)
+        if enabled == self._fb_enabled:
+            return
+        self._fb_enabled = enabled
+        if not enabled:
+            self._fb_by_key = {}
+            self._fb_items = []
+        self.update()
+
+    def feedback_enabled(self) -> bool:
+        return bool(self._fb_enabled)
+
+    def set_feedback_results(self, results) -> None:
+        """results: list[ComparisonResult] — статус, deviation_ms, beat, string, fret."""
+        by_key: dict = {}
+        items: list = []
+        for r in results or ():
+            status = str(getattr(r, "status", "") or "")
+            if not status:
+                continue
+            beat = float(getattr(r, "beat", 0.0) or 0.0)
+            st = int(getattr(r, "string", 0) or 0)
+            fr = int(getattr(r, "fret", 0) or 0)
+            dev = float(getattr(r, "deviation_ms", 0.0) or 0.0)
+            by_key[(round(beat, 2), st, fr)] = (status, dev)
+            items.append((beat, st, fr, status, dev))
+        self._fb_by_key = by_key
+        self._fb_items = items
+        if not self._fb_enabled:
+            return
+        self.update(self._feedback_dirty_rect())
+
+    def clear_feedback_results(self) -> None:
+        if not self._fb_by_key and not self._fb_items:
+            return
+        rect = self._feedback_dirty_rect() if self._fb_enabled else None
+        self._fb_by_key = {}
+        self._fb_items = []
+        if rect is not None:
+            self.update(rect)
+        else:
+            self.update()
+
+    def _feedback_dirty_rect(self) -> QRect:
+        """Dirty rect только вокруг нот с результатами (не весь виджет)."""
+        w = float(self.width())
+        h = float(self.height())
+        if not self._fb_items:
+            return QRect(0, 0, int(w), int(h))
+        ppb = float(self.px_per_beat)
+        ph_x = self.playhead_x
+        elapsed = self.current_beat
+        x0 = w
+        x1 = 0.0
+        for beat, _st, _fr, _status, _dev in self._fb_items:
+            x = ph_x + (float(beat) - elapsed) * ppb
+            if x < -40.0 or x > w + 40.0:
+                continue
+            x0 = min(x0, x - 26.0)
+            x1 = max(x1, x + 26.0)
+        if x1 <= x0:
+            return QRect(0, 0, int(w), int(h))
+        rx0 = max(0, int(x0))
+        rx1 = min(int(w), int(x1) + 1)
+        return QRect(rx0, int(self.RULER_H), max(1, rx1 - rx0), max(1, int(h - self.RULER_H)))
 
     def set_loop_zone(self, start_beat: float, end_beat: float, active: bool = True) -> None:
         """Зона петли A–B на дорожке. Вызывается из main_window."""
@@ -582,6 +694,49 @@ class ScrollTrackWidget(QWidget):
                     p.drawText(rect, Qt.AlignCenter, "×" if fr >= 42 else "●")
                 else:
                     p.drawText(rect, Qt.AlignCenter, str(fr))
+
+                # E2: оверлей статусов Feedback Mode (только если режим включён)
+                if self._fb_enabled:
+                    fb = self._fb_by_key.get((round(float(offset), 2), int(st), int(fr)))
+                    if fb is not None:
+                        fb_status, fb_dev = fb
+                        if fb_status == "ok":
+                            p.setBrush(self._brush_fb_ok)
+                            p.setPen(self._pen_fb_ok)
+                            p.drawRoundedRect(rect, self.CAPSULE_R, self.CAPSULE_R)
+                        elif fb_status == "early":
+                            shift = max(-6.0, min(6.0, float(fb_dev) * 0.05))
+                            p.setBrush(self._brush_fb_early)
+                            p.setPen(self._pen_fb_early)
+                            p.drawRoundedRect(rect.translated(shift, 0.0), self.CAPSULE_R, self.CAPSULE_R)
+                        elif fb_status == "late":
+                            shift = max(-6.0, min(6.0, float(fb_dev) * 0.05))
+                            p.setBrush(self._brush_fb_late)
+                            p.setPen(self._pen_fb_late)
+                            p.drawRoundedRect(rect.translated(shift, 0.0), self.CAPSULE_R, self.CAPSULE_R)
+                        elif fb_status == "wrong_note":
+                            p.setBrush(Qt.NoBrush)
+                            p.setPen(self._pen_fb_cross)
+                            p.drawLine(rect.topLeft(), rect.bottomRight())
+                            p.drawLine(rect.topRight(), rect.bottomLeft())
+                        elif fb_status == "missed":
+                            p.setBrush(self._brush_fb_missed)
+                            p.setPen(self._pen_fb_missed)
+                            p.drawRoundedRect(rect, self.CAPSULE_R, self.CAPSULE_R)
+
+                # E2: Wait Mode — жёлтая рамка вокруг ноты, которую нужно сыграть
+                if self._wait_note is not None and self._wait_note == (
+                    round(float(offset), 2),
+                    int(st),
+                    int(fr),
+                ):
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(self._pen_wait_note)
+                    p.drawRoundedRect(
+                        rect.adjusted(-3.0, -3.0, 3.0, 3.0),
+                        self.CAPSULE_R + 3.0,
+                        self.CAPSULE_R + 3.0,
+                    )
 
                 if self._selected_note == (float(offset), st, fr):
                     p.setBrush(Qt.NoBrush)

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import os
+import shutil
 import numpy as np
 
 from core.models import Note, Song, Technique, Track
@@ -8,6 +10,106 @@ from core.models import Note, Song, Technique, Track
 GUITAR_OPEN_MIDI = (64, 59, 55, 50, 45, 40, 35)
 BASS_OPEN_MIDI = (43, 38, 33, 28, 23, 18)
 DRUM_STRING_MAP = {1: 36, 2: 38, 3: 42, 4: 46, 5: 50, 6: 43}
+
+
+def _is_ascii_path(path: str) -> bool:
+    """True, если в пути только ASCII-символы (латиница, цифры, знаки)."""
+    return all(ord(ch) < 128 for ch in path)
+
+
+def _short_path(path: str) -> str:
+    """Короткий 8.3-путь Windows (обычно ASCII) или исходный путь, если он недоступен."""
+    if os.name != "nt":
+        return path
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(path, buf, len(buf))
+        if 0 < n < len(buf):
+            return buf.value
+    except Exception:
+        pass
+    return path
+
+
+def _ascii_cache_dir() -> str | None:
+    """Первая доступная для записи папка с ASCII-путём (для копии банка)."""
+    import tempfile
+
+    candidates: list[str] = [_short_path(tempfile.gettempdir())]
+    program_data = os.environ.get("ProgramData")
+    if program_data:
+        candidates.append(os.path.join(program_data, "GuitarPracticeStudio"))
+    system_drive = os.environ.get("SystemDrive")
+    if system_drive:
+        candidates.append(os.path.join(system_drive + os.sep, "GuitarPracticeStudio"))
+
+    for base in candidates:
+        if not base or not _is_ascii_path(base):
+            continue
+        try:
+            os.makedirs(base, exist_ok=True)
+            probe = os.path.join(base, ".write_probe")
+            with open(probe, "wb") as f:
+                f.write(b"ok")
+            os.remove(probe)
+            return base
+        except OSError:
+            continue
+    return None
+
+
+_SF2_LOAD_PATH_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def resolve_sf2_load_path(path: str | None) -> str | None:
+    """Путь к .sf2, пригодный для tinysoundfont (TinySoundFont открывает файл в ANSI-кодировке Windows).
+
+    Путь с кириллицей («C:\\Пользователи\\Иван\\...») fopen() не находит, и tinysoundfont
+    выдаёт «Could not load SoundFont file: ...». Порядок решения:
+      1) ASCII-путь — как есть;
+      2) короткий 8.3-путь Windows (E:\\889D~1) — без копирования;
+      3) копия банка в ASCII-папку кэша (если 8.3-имена на томе отключены).
+    """
+    if not path or _is_ascii_path(path):
+        return path
+
+    short = _short_path(path)
+    if _is_ascii_path(short) and os.path.isfile(short):
+        return short
+
+    try:
+        st = os.stat(path)
+    except OSError:
+        return path
+
+    key = (os.path.abspath(path).lower(), int(st.st_size), int(st.st_mtime))
+    cached = _SF2_LOAD_PATH_CACHE.get(key)
+    if cached and os.path.isfile(cached):
+        return cached
+
+    base = _ascii_cache_dir()
+    if not base:
+        return path
+
+    name = "bank_%s.sf2" % hashlib.sha1(key[0].encode("utf-8")).hexdigest()[:12]
+    dst = os.path.join(base, name)
+    try:
+        fresh = (
+            os.path.isfile(dst)
+            and os.path.getsize(dst) == st.st_size
+            and int(os.path.getmtime(dst)) == int(st.st_mtime)
+        )
+        if not fresh:
+            tmp = dst + ".tmp"
+            shutil.copy2(path, tmp)
+            os.replace(tmp, dst)
+    except OSError:
+        return path
+
+    _SF2_LOAD_PATH_CACHE[key] = dst
+    return dst
 
 def note_to_midi(track: Track, note: Note) -> int:
     if track.instrument_role == "drums":
@@ -168,8 +270,13 @@ def _render_tsf_region(
     solo_track_idx: int | None = None,
     include_tracks: set[int] | None = None,
     ignore_track_gain: bool = False,
+    on_error=None,
 ) -> np.ndarray:
-    """Оффлайн-рендер указанного набора дорожек через TinySoundFont."""
+    """Оффлайн-рендер указанного набора дорожек через TinySoundFont.
+
+    C3.5: если банк не загрузился (битый файл, нет доступа), тихо откатываемся
+    на встроенный Karplus-синтезатор и сообщаем наверх через on_error(exc).
+    """
     import tinysoundfont
 
     sr = song.sample_rate
@@ -177,7 +284,23 @@ def _render_tsf_region(
     target_len = max(1, int(round(orig_len / max(0.10, speed_factor))))
 
     synth = tinysoundfont.Synth(samplerate=sr)
-    sfid = synth.sfload(sf2_path)
+    try:
+        sfid = synth.sfload(resolve_sf2_load_path(sf2_path) or sf2_path)
+    except Exception as exc:
+        if callable(on_error):
+            try:
+                on_error(exc)
+            except Exception:
+                pass
+        return _render_karplus_region(
+            song,
+            start_sample,
+            end_sample,
+            speed_factor,
+            solo_track_idx=solo_track_idx,
+            include_tracks=include_tracks,
+            ignore_track_gain=ignore_track_gain,
+        )
     synth.gain = 0.72
 
     events: list[tuple[int, int, str, int, int, int]] = []
@@ -269,9 +392,23 @@ class SynthEngine:
     def __init__(self, user_bank_path: str | None = None) -> None:
         self.user_bank_path = user_bank_path
         self.auto_balance: bool = True   # авто-выравнивание громкости треков
+        # C3.5: сбой загрузки .sf2 -> откат на встроенный синтезатор + подсказка в UI
+        self.bank_error: str = ""
+        self.on_bank_error = None  # callback(str) — вызывается при сбое sfload
 
     def set_user_bank(self, path: str | None) -> None:
         self.user_bank_path = path
+        self.bank_error = ""
+
+    def _note_bank_error(self, exc) -> None:
+        """C3.5: запоминает сбой загрузки банка и сообщает наверх (UI покажет подсказку)."""
+        self.bank_error = str(exc)
+        cb = self.on_bank_error
+        if callable(cb):
+            try:
+                cb(self.bank_error)
+            except Exception:
+                pass
 
     def _has_valid_sf2(self) -> bool:
         p = self.user_bank_path
@@ -334,10 +471,12 @@ class SynthEngine:
             t_buf = _render_tsf_region(
                 song, self.user_bank_path, start_sample, end_sample, speed_factor,  # type: ignore[arg-type]
                 include_tracks=target_set, ignore_track_gain=True,
+                on_error=self._note_bank_error,
             )
             b_buf = _render_tsf_region(
                 song, self.user_bank_path, start_sample, end_sample, speed_factor,  # type: ignore[arg-type]
                 include_tracks=backing_set, ignore_track_gain=False,
+                on_error=self._note_bank_error,
             )
         else:
             t_buf = _render_karplus_region(
@@ -365,7 +504,7 @@ class SynthEngine:
     ) -> np.ndarray:
         """Совместимый метод единого рендера (для предпрослушивания и тестов)."""
         if self._has_valid_sf2():
-            buf = _render_tsf_region(song, self.user_bank_path, start_sample, end_sample, speed_factor, solo_track_idx)  # type: ignore[arg-type]
+            buf = _render_tsf_region(song, self.user_bank_path, start_sample, end_sample, speed_factor, solo_track_idx, on_error=self._note_bank_error)  # type: ignore[arg-type]
         else:
             buf = _render_karplus_region(song, start_sample, end_sample, speed_factor, solo_track_idx)
         buf *= float(master_gain)
@@ -396,33 +535,42 @@ class SynthEngine:
             import tinysoundfont
 
             synth = tinysoundfont.Synth(samplerate=song.sample_rate)
-            sfid = synth.sfload(self.user_bank_path)
+            load_path = resolve_sf2_load_path(self.user_bank_path) or self.user_bank_path
             try:
-                for tr in song.tracks:
-                    buf = self._render_tsf_single_with_synth(song, synth, sfid, total, tr.index)
-                    buf *= float(master_gain)
-                    if self.auto_balance:
-                        self._auto_balance_track(tr, buf)
-                    if callable(on_track):
-                        on_track(tr.index, buf)
-                    del buf
-            finally:
+                sfid = synth.sfload(load_path)
+            except Exception as exc:
+                sfid = None
+                self._note_bank_error(exc)
+            if sfid is not None:
+                self.bank_error = ""
                 try:
-                    synth.delsynth()
-                except Exception:
-                    pass
-        else:
-            for tr in song.tracks:
-                buf = _render_karplus_region(
-                    song, 0, total, speed_factor=1.0,
-                    include_tracks={tr.index}, ignore_track_gain=True,
-                )
-                buf *= float(master_gain)
-                if self.auto_balance:
-                    self._auto_balance_track(tr, buf)
-                if callable(on_track):
-                    on_track(tr.index, buf)
-                del buf
+                    for tr in song.tracks:
+                        buf = self._render_tsf_single_with_synth(song, synth, sfid, total, tr.index)
+                        buf *= float(master_gain)
+                        if self.auto_balance:
+                            self._auto_balance_track(tr, buf)
+                        if callable(on_track):
+                            on_track(tr.index, buf)
+                        del buf
+                finally:
+                    try:
+                        synth.delsynth()
+                    except Exception:
+                        pass
+                return
+
+        # C3.5: банк невалиден или не загрузился — встроенный Karplus-синтезатор
+        for tr in song.tracks:
+            buf = _render_karplus_region(
+                song, 0, total, speed_factor=1.0,
+                include_tracks={tr.index}, ignore_track_gain=True,
+            )
+            buf *= float(master_gain)
+            if self.auto_balance:
+                self._auto_balance_track(tr, buf)
+            if callable(on_track):
+                on_track(tr.index, buf)
+            del buf
 
     def render_all_tracks_1x(self, song: Song, master_gain: float = 0.85) -> dict[int, np.ndarray]:
         """Обратно совместимая обёртка: собирает dict[track_index, buf] из streaming-рендера."""

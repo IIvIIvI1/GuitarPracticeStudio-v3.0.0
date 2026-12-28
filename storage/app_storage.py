@@ -214,6 +214,151 @@ class AppStorage:
             return self.user_bank_path
         return None
 
+    # --- E2 (v3.0.0): Feedback Mode (аддитивные ключи, schema_version не меняется) ---
+
+    def load_feedback_settings(self) -> dict:
+        """Настройки Feedback Mode: режим анализа, допуск (мс), задержка анализа (с),
+        Wait Mode и таймаут ожидания (с)."""
+        cfg = {
+            "feedback_mode": "auto",
+            "feedback_tolerance_ms": 50,
+            "input_chunk_seconds": 2.0,
+            "wait_mode": False,
+            "wait_mode_timeout_sec": 5.0,
+        }
+        if not os.path.isfile(self.settings_path):
+            return cfg
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return cfg
+        mode = str(data.get("feedback_mode", cfg["feedback_mode"]) or "").strip().lower()
+        cfg["feedback_mode"] = mode if mode in ("auto", "mono", "chord") else "auto"
+        try:
+            tol = int(round(float(data.get("feedback_tolerance_ms", cfg["feedback_tolerance_ms"]))))
+            cfg["feedback_tolerance_ms"] = max(10, min(300, tol))
+        except (TypeError, ValueError):
+            cfg["feedback_tolerance_ms"] = 50
+        try:
+            chunk = float(data.get("input_chunk_seconds", cfg["input_chunk_seconds"]))
+            cfg["input_chunk_seconds"] = min((2.0, 4.0, 8.0), key=lambda c: abs(c - chunk))
+        except (TypeError, ValueError):
+            cfg["input_chunk_seconds"] = 2.0
+        cfg["wait_mode"] = bool(data.get("wait_mode", False))
+        try:
+            wt = float(data.get("wait_mode_timeout_sec", cfg["wait_mode_timeout_sec"]))
+            cfg["wait_mode_timeout_sec"] = min((3.0, 5.0, 10.0), key=lambda c: abs(c - wt))
+        except (TypeError, ValueError):
+            cfg["wait_mode_timeout_sec"] = 5.0
+        return cfg
+
+    def save_feedback_settings(
+        self,
+        mode: str,
+        tolerance_ms: int,
+        chunk_seconds: float,
+        wait_mode: bool | None = None,
+        wait_timeout_sec: float | None = None,
+    ) -> None:
+        """Сохраняет только ключи Feedback Mode, не затирая остальные настройки."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        m = str(mode or "").strip().lower()
+        data["feedback_mode"] = m if m in ("auto", "mono", "chord") else "auto"
+        try:
+            data["feedback_tolerance_ms"] = max(10, min(300, int(round(float(tolerance_ms)))))
+        except (TypeError, ValueError):
+            data["feedback_tolerance_ms"] = 50
+        try:
+            chunk = float(chunk_seconds)
+            data["input_chunk_seconds"] = min((2.0, 4.0, 8.0), key=lambda c: abs(c - chunk))
+        except (TypeError, ValueError):
+            data["input_chunk_seconds"] = 2.0
+        if wait_mode is not None:
+            data["wait_mode"] = bool(wait_mode)
+        if wait_timeout_sec is not None:
+            try:
+                wt = float(wait_timeout_sec)
+                data["wait_mode_timeout_sec"] = min((3.0, 5.0, 10.0), key=lambda c: abs(c - wt))
+            except (TypeError, ValueError):
+                data["wait_mode_timeout_sec"] = 5.0
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    # --- E1 (v3.0.0): вход AudioIn (аддитивные ключи, schema_version не меняется) ---
+
+    def load_input_settings(self) -> dict:
+        """Настройки входа AudioIn: устройство, Noise Gate (дБ), input_offset_ms.
+
+        Ключи аддитивные (input_device, input_noise_gate_db, input_offset_ms) и
+        НЕ смешиваются с sync_offset_ms (курсор) и mp3_offset_ms (привязка MP3).
+        """
+        cfg = {
+            "input_device": "",
+            "input_noise_gate_db": -45.0,
+            "input_offset_ms": 0,
+        }
+        if not os.path.isfile(self.settings_path):
+            return cfg
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return cfg
+        try:
+            cfg["input_device"] = str(data.get("input_device", cfg["input_device"]) or "")
+        except Exception:
+            cfg["input_device"] = ""
+        try:
+            gate = float(data.get("input_noise_gate_db", cfg["input_noise_gate_db"]))
+            cfg["input_noise_gate_db"] = max(-70.0, min(-5.0, gate))
+        except (TypeError, ValueError):
+            cfg["input_noise_gate_db"] = -45.0
+        try:
+            cfg["input_offset_ms"] = int(round(float(data.get("input_offset_ms", 0) or 0)))
+        except (TypeError, ValueError):
+            cfg["input_offset_ms"] = 0
+        return cfg
+
+    def save_input_settings(
+        self,
+        device_name: str,
+        gate_db: float,
+        offset_ms: int | None = None,
+    ) -> None:
+        """Сохраняет только ключи входа, не затирая остальные настройки и schema_version."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        data["input_device"] = str(device_name or "")
+        try:
+            data["input_noise_gate_db"] = round(max(-70.0, min(-5.0, float(gate_db))), 1)
+        except (TypeError, ValueError):
+            data["input_noise_gate_db"] = -45.0
+        if offset_ms is not None:
+            try:
+                data["input_offset_ms"] = int(round(float(offset_ms)))
+            except (TypeError, ValueError):
+                data["input_offset_ms"] = 0
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
     def install_user_bank(self, source_sf2_path: str) -> str:
         src = os.path.abspath(source_sf2_path)
         dst = os.path.abspath(self.user_bank_path)

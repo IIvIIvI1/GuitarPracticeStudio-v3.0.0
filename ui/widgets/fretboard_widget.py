@@ -1,12 +1,59 @@
+import os
 import time
 from PySide6.QtCore import Qt, QPointF, QRect, QRectF, Signal
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QLinearGradient,
-    QRadialGradient, QPolygonF, QFont
+    QRadialGradient, QPolygonF, QFont, QOpenGLContext
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
+
+try:  # v3.0.0 (приоритет 4): GPU-рендер грифа через QOpenGLWidget (QPainter по GL).
+    from PySide6.QtOpenGLWidgets import QOpenGLWidget as _QOpenGLWidget
+except Exception:  # pragma: no cover - Qt без OpenGL-виджетов
+    _QOpenGLWidget = None
 
 from ui.i18n import tr
+
+# --- v3.0.0: выбор пути отрисовки (GPU или софтверный QPainter) ---------------
+# Кэш результата пробы: OpenGL-контекст создаётся один раз на процесс.
+_GL_PROBE_DONE = False
+_GL_SUPPORTED = False
+
+
+def opengl_supported() -> bool:
+    """True, если в текущей платформе реально создаётся OpenGL-контекст.
+
+    В тестах и headless-режиме (QT_QPA_PLATFORM=offscreen/minimal) всегда False —
+    тогда грифа рисует обычный QWidget+QPainter (поведение 1:1 как раньше).
+    Принудительно отключить GPU: переменная окружения GPS_NO_OPENGL=1.
+    """
+    global _GL_PROBE_DONE, _GL_SUPPORTED
+    if _GL_PROBE_DONE:
+        return _GL_SUPPORTED
+    _GL_PROBE_DONE = True
+    _GL_SUPPORTED = False
+    if _QOpenGLWidget is None:
+        return False
+    if str(os.environ.get("GPS_NO_OPENGL", "")).strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    app = QApplication.instance()
+    if app is None:
+        return False
+    try:
+        platform = str(app.platformName() or "")
+    except Exception:
+        return False
+    if platform in ("offscreen", "minimal", "minimalegl", "vnc", "linuxfb", "eglfs"):
+        return False
+    try:
+        ctx = QOpenGLContext()
+        if not ctx.create():
+            return False
+        ctx.doneCurrent()
+    except Exception:
+        return False
+    _GL_SUPPORTED = True
+    return _GL_SUPPORTED
 
 STRING_COLORS = [
     "#38bdf8",  # 1-я (E) — небесно-голубой
@@ -23,8 +70,14 @@ OPEN_LABELS = ["1 E", "2 B", "3 G", "4 D", "5 A", "6 E"]
 LABEL_FRETS = (3, 5, 7, 9, 12, 15, 17, 19, 21, 24)
 
 
-class FretboardWidget(QWidget):
-    """Векторный гитарный гриф с аппаратным сглаживанием, градиентами и 60 FPS анимацией."""
+class _FretboardScene:
+    """Вся логика и отрисовка грифа (mixin): состояние, анимации, сцена.
+
+    v3.0.0: сцена рисуется в готовый QPainter (`_paint_scene`), поэтому один и
+    тот же код работает и на софтверном QWidget (FretboardWidget), и на
+    QOpenGLWidget (FretboardGLWidget, GPU-рендер через OpenGL paint engine).
+    Виджет-наследник задаёт только способ получить QPainter.
+    """
 
     noteClicked = Signal(int, int)
     animationRequested = Signal()
@@ -192,6 +245,15 @@ class FretboardWidget(QWidget):
         self._c_dead = QColor("#64748b")
         self._c_nut = QColor("#faf6f0")
         self._c_preview_fill = QColor(30, 41, 59, 210)
+
+        # E2 (v3.0.0): кольца статуса Feedback Mode (диагностика, не геймплей)
+        self._fb_enabled: bool = False
+        self._fb_rings: list = []
+        self._pen_fb_missed = QPen(QColor("#7a6f65"), 2.0)
+        self._pen_fb_wrong = QPen(QColor("#fb7185"), 2.2)
+        # E2 (v3.0.0): Wait Mode — жёлтое кольцо «следующая нота»
+        self._wait_note: tuple | None = None
+        self._pen_wait_note = QPen(QColor("#fbbf24"), 2.4)
 
         # Готовые перья paintEvent (ни одного QPen в кадре)
         self._pen_card_border = QPen(QColor("#1f2937"), 1.0)
@@ -373,6 +435,66 @@ class FretboardWidget(QWidget):
         """Принудительный repaint после возврата окна из свёрнутого/скрытого состояния."""
         self.repaint()
 
+    # --- E2 (v3.0.0): кольца статуса Feedback Mode ---
+
+    def set_feedback_enabled(self, enabled: bool) -> None:
+        """Вкл/выкл кольца ошибок (при False гриф рисуется как раньше)."""
+        enabled = bool(enabled)
+        if enabled == self._fb_enabled:
+            return
+        self._fb_enabled = enabled
+        if not enabled:
+            self._fb_rings = []
+        self.update()
+
+    def feedback_enabled(self) -> bool:
+        return bool(self._fb_enabled)
+
+    def set_feedback_results(self, results) -> None:
+        """results: list[ComparisonResult]; кольца — missed (серое) и wrong_note (красное)."""
+        rings = []
+        for r in results or ():
+            status = str(getattr(r, "status", "") or "")
+            if status not in ("missed", "wrong_note"):
+                continue
+            st = int(getattr(r, "string", 0) or 0)
+            fr = int(getattr(r, "fret", 0) or 0)
+            if not (1 <= st <= self.STRINGS):
+                continue
+            rings.append((st, fr, status))
+        self._fb_rings = rings[:24]
+        if self._fb_enabled:
+            self.update()
+
+    def clear_feedback_results(self) -> None:
+        if not self._fb_rings:
+            return
+        self._fb_rings = []
+        if self._fb_enabled:
+            self.update()
+
+    # --- E2 (v3.0.0): Wait Mode — жёлтое кольцо «следующая нота» ---
+
+    def set_wait_note(self, string: int, fret: int) -> None:
+        """Подсветить струну/лад, которую пользователь должен сыграть в Wait Mode."""
+        try:
+            key = (int(string), int(fret))
+        except (TypeError, ValueError):
+            return
+        if self._wait_note == key:
+            return
+        self._wait_note = key
+        self.update()
+
+    def clear_wait_note(self) -> None:
+        if self._wait_note is None:
+            return
+        self._wait_note = None
+        self.update()
+
+    def wait_note(self):
+        return self._wait_note
+
     def take_paint_stats(self):
         """Отдаёт (кадров, сумма мс, максимум мс) времени paintEvent и обнуляет счётчики."""
         stats = (self._pm_n, self._pm_sum, self._pm_max)
@@ -488,10 +610,19 @@ class FretboardWidget(QWidget):
         self.animationRequested.emit()
         self.update()
 
-    def paintEvent(self, event):
+    def _paint_with_timing(self, paint_fn) -> None:
+        """Замер времени кадра (B5.2): бюджет ≤ 16.6 мс (общий для QWidget и GL)."""
         t_paint0 = time.perf_counter()
-        now = t_paint0
-        p = QPainter(self)
+        paint_fn()
+        ms = (time.perf_counter() - t_paint0) * 1000.0
+        self._pm_n += 1
+        self._pm_sum += ms
+        if ms > self._pm_max:
+            self._pm_max = ms
+
+    def _paint_scene(self, p: QPainter) -> None:
+        """Вся сцена грифа в уже открытый QPainter (0 конструкторов QPen/Brush/Color/Font)."""
+        now = time.perf_counter()
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
 
@@ -766,6 +897,42 @@ class FretboardWidget(QWidget):
                     p.setPen(self._ag_pen)
                     p.drawEllipse(QPointF(mx, my), r_ag, r_ag)
 
+        # E2: Wait Mode — жёлтое кольцо вокруг ноты, которую нужно сыграть
+        if self._wait_note is not None and self._wait_note[0] >= 1:
+            st_w, fr_w = self._wait_note
+            if st_w <= self.STRINGS:
+                if fr_w > 0:
+                    show_w = not (fr_w - 1 < self.view_pos or fr_w > self.view_pos + self.VISIBLE_FRETS)
+                    mx_w = self._fret_x(fr_w - 0.5) if show_w else None
+                else:
+                    show_w = self.view_pos <= 0.5
+                    mx_w = (self._fret_x(0) + 8.0) if show_w else None
+                if mx_w is not None:
+                    my_w = self._string_y(st_w, mx_w)
+                    r_w = self.RADIUS * 1.55
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(self._pen_wait_note)
+                    p.drawEllipse(QPointF(mx_w, my_w), r_w, r_w)
+
+        # E2: кольца статуса Feedback Mode (missed — серое, wrong_note — красное)
+        if self._fb_enabled and self._fb_rings:
+            p.setBrush(Qt.NoBrush)
+            for st, fr, status in self._fb_rings:
+                if not (1 <= st <= self.STRINGS):
+                    continue
+                if fr > 0:
+                    if fr - 1 < self.view_pos or fr > self.view_pos + self.VISIBLE_FRETS:
+                        continue
+                    mx = self._fret_x(fr - 0.5)
+                else:
+                    if self.view_pos > 0.5:
+                        continue
+                    mx = self._fret_x(0) + 8.0
+                my = self._string_y(st, mx)
+                r_fb = self.RADIUS * 1.35
+                p.setPen(self._pen_fb_wrong if status == "wrong_note" else self._pen_fb_missed)
+                p.drawEllipse(QPointF(mx, my), r_fb, r_fb)
+
         # Вспышка при клике мышью
         if self._flash_pt:
             st, fr = self._flash_pt
@@ -774,11 +941,60 @@ class FretboardWidget(QWidget):
             p.setPen(self._pen_flash)
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(QPointF(fx, fy), 14.0, 14.0)
+
+
+class FretboardWidget(_FretboardScene, QWidget):
+    """Софтверный рендер грифа (QPainter по QWidget) — fallback и тесты.
+
+    Используется, когда OpenGL-контекст недоступен (offscreen/minimal-платформа,
+    старые драйверы, GPS_NO_OPENGL=1). Поведение и API — как в v2.0.
+    """
+
+    def paintEvent(self, event):
+        self._paint_with_timing(self._paint_widget)
+
+    def _paint_widget(self):
+        p = QPainter(self)
+        self._paint_scene(p)
         p.end()
 
-        # Замер времени кадра (B5.2): бюджет ≤ 16.6 мс
-        ms = (time.perf_counter() - t_paint0) * 1000.0
-        self._pm_n += 1
-        self._pm_sum += ms
-        if ms > self._pm_max:
-            self._pm_max = ms
+
+if _QOpenGLWidget is not None:
+
+    class FretboardGLWidget(_FretboardScene, _QOpenGLWidget):
+        """GPU-рендер грифа (v3.0.0, приоритет 4): QPainter поверх QOpenGLWidget.
+
+        QPainter внутри paintGL рисует через OpenGL paint engine, то есть всю
+        сцену растеризует видеокарта (60 FPS на 4K без пиков CPU). Логика,
+        анимации, afterglow, каподастр и все кэши — из _FretboardScene.
+        """
+
+        def initializeGL(self):
+            # Контекст готов; отдельная инициализация ресурсов не требуется —
+            # все перья/градиенты уже в кэше _build_caches().
+            pass
+
+        def paintGL(self):
+            self._paint_with_timing(self._paint_gl)
+
+        def _paint_gl(self):
+            p = QPainter(self)
+            self._paint_scene(p)
+            p.end()
+
+else:  # pragma: no cover - Qt без OpenGL-виджетов
+    FretboardGLWidget = None
+
+
+def create_fretboard(parent=None):
+    """Создаёт виджет грифа: GPU (QOpenGLWidget) или софтверный QPainter-fallback.
+
+    Выбор делает opengl_supported(): проверяет платформу и реальное создание
+    QOpenGLContext. Любая проблема → обычный FretboardWidget (программа работает).
+    """
+    if FretboardGLWidget is not None and opengl_supported():
+        try:
+            return FretboardGLWidget(parent)
+        except Exception:
+            pass
+    return FretboardWidget(parent)

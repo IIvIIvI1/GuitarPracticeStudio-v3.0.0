@@ -556,10 +556,23 @@ class PeaksI18nTests(unittest.TestCase):
                 self.assertTrue(value, f"ключ {key} должен быть в {lang}")
 
     def test_main_window_uses_safe_tr_keys(self):
-        with open(os.path.join(ROOT, "ui", "main_window.py"), "r", encoding="utf-8") as f:
-            source = f.read()
+        # v3.0.0: подменю «MP3 / оригинал» собирает ui/controllers/menu_controller.py,
+        # поэтому ключи ищем в main_window.py + всех контроллерах.
+        paths = [os.path.join(ROOT, "ui", "main_window.py")]
+        ctrl_dir = os.path.join(ROOT, "ui", "controllers")
+        if os.path.isdir(ctrl_dir):
+            paths += [
+                os.path.join(ctrl_dir, name)
+                for name in sorted(os.listdir(ctrl_dir))
+                if name.endswith(".py")
+            ]
+        chunks = []
+        for path in paths:
+            with open(path, "r", encoding="utf-8") as f:
+                chunks.append(f.read())
+        source = "\n".join(chunks)
         for key in self.KEYS:
-            self.assertIn(f'"{key}"', source, f"ключ {key} не используется в main_window.py")
+            self.assertIn(f'"{key}"', source, f"ключ {key} не используется в main_window.py/controllers")
         self.assertIn("_on_auto_align_mp3", source)
         self.assertIn("set_peak_envelopes", source)
         self.assertIn("auto_align_mp3_offset", source)

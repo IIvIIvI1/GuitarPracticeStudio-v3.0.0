@@ -25,7 +25,10 @@ from PySide6.QtWidgets import (
     QWidgetAction,
 )
 
+from core.audio_in import AudioIn
 from core.audio_out import AudioOut
+from core.feedback_mode import FeedbackAnalyzer, expected_from_song, warmup_async
+from core.wait_guard import WaitGuard
 from core.builtin_demos import DEMO_CATALOG, create_builtin_demo_handle
 from core.count_in import clamp_count_in_bars, pulse_glyph
 from core.gp_importer import LazySongHandle, open_gp_file
@@ -42,11 +45,18 @@ from ui.i18n import load_lang, save_lang, tr
 from ui.icons import ensure_icon_files, icon
 from ui.settings_dialog import SettingsDialog
 from ui.song_adapter import sample_to_segment_and_beat, sections_to_minimap, track_to_view_segments
-from ui.widgets.fretboard_widget import FretboardWidget
+from ui.widgets.fretboard_widget import FretboardWidget, create_fretboard
+from ui.controllers import (
+    CountInController,
+    FocusController,
+    MenuController,
+    SyncController,
+)
 from ui.widgets.minimap_widget import MinimapWidget
 from ui.widgets.minimap_zoom_bar import MinimapZoomBar
 from ui.widgets.mixer_widget import MixerWidget
 from ui.widgets.mp3_controls_widget import MP3_FILTER
+from ui.widgets.feedback_scale_widget import FeedbackScaleWidget
 from ui.widgets.scroll_track_widget import ScrollTrackWidget
 
 SUPPORTED_FILTER = "Guitar Pro (*.gp3 *.gp4 *.gp5 *.gpx *.gp *.gtp);;All files (*.*)"
@@ -454,6 +464,65 @@ class MainWindow(QMainWindow):
         # B5.5: режим фокуса (F11 / Esc) — нижний док скрыт, виджеты не уничтожаются
         self.focus_mode: bool = False
 
+        # v3.0.0: контроллеры (разбиение монолита, п.2.4 ARCHITECTURE_LIMITS):
+        # меню ⋯ и MP3, режим фокуса, отсчёт/разгон, редактор точек синхронизации.
+        # MainWindow остаётся оркестратором и делегирует им прежние методы.
+        self.menu_ctrl = MenuController(self)
+        self.focus_ctrl = FocusController(self)
+        self.count_in_ctrl = CountInController(self)
+        self.sync_ctrl = SyncController(self)
+
+        # E1/E2 (v3.0.0): ПОСТОЯННЫЙ AudioIn (живёт всё окно) + фоновый анализатор
+        # Feedback Mode. AudioIn слушает только когда включён Feedback Mode (или
+        # открыт диалог настроек); закрывается в closeEvent.
+        self.audio_in = None
+        self.feedback = None
+        self.feedback_enabled = False
+        self._feedback_window = (0, 0)
+        self._feedback_expected = []
+        try:
+            _fb_cfg = self.storage.load_feedback_settings()
+        except Exception:
+            _fb_cfg = {"feedback_mode": "auto", "feedback_tolerance_ms": 50, "input_chunk_seconds": 2.0}
+        self.feedback_mode = str(_fb_cfg.get("feedback_mode", "auto") or "auto")
+        self.feedback_tolerance_ms = int(_fb_cfg.get("feedback_tolerance_ms", 50) or 50)
+        self.feedback_chunk_seconds = float(_fb_cfg.get("input_chunk_seconds", 2.0) or 2.0)
+        # E2 (v3.0.0): Wait Mode (пошаговый режим)
+        self.wait_mode = bool(_fb_cfg.get("wait_mode", False))
+        self.wait_timeout_sec = float(_fb_cfg.get("wait_mode_timeout_sec", 5.0) or 5.0)
+        self.wait_guard = None
+        self._wait_active = False
+        self._wait_correct = False
+        self._wait_timed_out = False
+        self._wait_prompt = False
+        self._wait_note_abs = None
+        try:
+            _in_cfg = self.storage.load_input_settings()
+            self.audio_in = AudioIn(gate_db=float(_in_cfg.get("input_noise_gate_db", -45.0)))
+            self.feedback = FeedbackAnalyzer(
+                self.audio_in,
+                chunk_seconds=self.feedback_chunk_seconds,
+                mode=self.feedback_mode,
+                tolerance_ms=self.feedback_tolerance_ms,
+                input_offset_ms=int(_in_cfg.get("input_offset_ms", 0) or 0),
+            )
+            # E2: эталон «по окну» — ноты табулатуры вокруг текущей позиции Song
+            self.feedback.set_expected_provider(self._feedback_expected_provider)
+            self.feedback.set_position_provider(self._feedback_position_provider)
+            # E2: быстрый детектор для Wait Mode (без librosa, ~1 мс на окно)
+            self.wait_guard = WaitGuard(
+                self.audio_in,
+                on_correct=self._on_wait_correct,
+                on_timeout=self._on_wait_timeout,
+                timeout_sec=self.wait_timeout_sec,
+            )
+            # У1: прогрев librosa/numba в фоне при старте (первый чанк быстрее)
+            warmup_async()
+        except Exception:
+            self.audio_in = None
+            self.feedback = None
+            self.wait_guard = None
+
         self._scrub_dir: int = 0
         self._scrub_beat: float = 0.0
         self._scrub_last_t: float = 0.0
@@ -474,6 +543,16 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_language()
+
+        # E2 (v3.0.0): раз в 500 мс забираем результаты анализа Feedback Mode
+        self._feedback_timer = QTimer(self)
+        self._feedback_timer.setInterval(500)
+        self._feedback_timer.timeout.connect(self._on_feedback_tick)
+
+        # E2 (v3.0.0): Wait Mode — раз в 100 мс проверяем «ждём ноту» и запускаем WaitGuard
+        self._wait_timer = QTimer(self)
+        self._wait_timer.setInterval(100)
+        self._wait_timer.timeout.connect(self._on_wait_tick)
 
         # Миграция settings.json (B5.0): schema_version, диапазон sync_offset_ms
         success, warn_key = self.storage.migrate_settings()
@@ -783,6 +862,13 @@ class MainWindow(QMainWindow):
         self.minimap_scroll.valueChanged.connect(self._on_minimap_scrollbar_moved)
         main_lay.addWidget(self.minimap_scroll)
 
+        # ===== E2: шкала обратной связи «Раньше / Точно / Позже» (видна при Feedback Mode) =====
+        self.feedback_scale = FeedbackScaleWidget()
+        self.feedback_scale.set_tolerance(int(self.feedback_tolerance_ms))
+        self.feedback_scale.set_language(self.lang)
+        self.feedback_scale.setVisible(False)
+        main_lay.addWidget(self.feedback_scale)
+
         # ===== Дорожки табов (A и B) =====
         self.track_splitter = QSplitter(Qt.Vertical)
         self.track_splitter.setChildrenCollapsible(False)
@@ -807,7 +893,8 @@ class MainWindow(QMainWindow):
         main_lay.addWidget(self.track_splitter, 1)
 
         # ===== Гриф =====
-        self.fretboard = FretboardWidget()
+        # v3.0.0: GPU-рендер грифа (QOpenGLWidget) с fallback на QPainter-виджет
+        self.fretboard = create_fretboard()
         self.fretboard.noteClicked.connect(self._on_fret_preview_click)
         self.fretboard.animationRequested.connect(self._ensure_anim_ticker)
         main_lay.addWidget(self.fretboard)
@@ -1069,6 +1156,8 @@ class MainWindow(QMainWindow):
         self.minimap.set_language(self.lang)
         self.minimap_zoom.set_language(self.lang)
         self.fretboard.set_language(self.lang)
+        if getattr(self, "feedback_scale", None) is not None:
+            self.feedback_scale.set_language(self.lang)
         self.mixer_panel.mp3_panel.set_language(self.lang)
         self.mixer_panel.pitch_panel.set_language(self.lang)
         self._sync_minimap_loop_visuals()
@@ -1094,17 +1183,9 @@ class MainWindow(QMainWindow):
                 )
 
     def _count_in_suffix(self) -> str:
-        """B5.4/B5.5: единая подпись отсчёта «· Отсчёт: N такт(а)» для статус-бара и статуса петли."""
-        if self.count_in_bars <= 0 or self.count_in_loop_mode == "off":
-            return ""
-        ci_fb = {
-            0: ("Отсчёт: Выкл", "Count-in: Off"),
-            1: ("Отсчёт: 1 такт", "Count-in: 1 bar"),
-            2: ("Отсчёт: 2 такта", "Count-in: 2 bars"),
-            4: ("Отсчёт: 4 такта", "Count-in: 4 bars"),
-        }
-        ci_ru, ci_en = ci_fb.get(self.count_in_bars, ("Отсчёт", "Count-in"))
-        return f" · {self._safe_tr(f'count_in_bars_{self.count_in_bars}', ci_ru, ci_en)}"
+        """B5.4/B5.5: единая подпись отсчёта (логика — в CountInController)."""
+        ctrl = getattr(self, "count_in_ctrl", None) or CountInController(self)
+        return ctrl.suffix()
 
     def _update_mix_summary(self) -> None:
         L = self.lang
@@ -1161,66 +1242,44 @@ class MainWindow(QMainWindow):
             except Exception:
                 cnt = str(n)
             sync_edit_txt = f" · {cnt}"
+        # E2 (v3.0.0): Wait Mode — индикатор «⏸ Ждём ноту...» / подсказка после таймаута
+        wait_txt = ""
+        _t = getattr(self, "transport", None)
+        if getattr(self, "wait_mode", False) and _t is not None and bool(getattr(_t, "waiting", False)):
+            if getattr(self, "_wait_prompt", False):
+                wait_txt = " · ⏸ " + self._safe_tr(
+                    "wait_timeout_hint", "Нажмите Play, чтобы продолжить", "Press Play to continue"
+                )
+            else:
+                left = 0
+                _guard = getattr(self, "wait_guard", None)
+                if _guard is not None:
+                    try:
+                        if _guard.is_waiting():
+                            left = int(round(_guard.time_left()))
+                    except Exception:
+                        left = 0
+                base = self._safe_tr("wait_waiting_note", "Ждём ноту...", "Waiting for note...")
+                unit = "с" if self.lang == "ru" else "s"
+                wait_txt = f" · ⏸ {base}" + (f" ({left} {unit})" if left > 0 else "")
         banner_sync = getattr(self, "_sync_sync_banner", None)
         if callable(banner_sync):
             banner_sync()
         self.status_info_lbl.setText(
-            f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{mp3_txt}{pitch_txt}{focus_txt}{sync_edit_txt}"
+            f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{mp3_txt}{pitch_txt}{focus_txt}"
+            f"{sync_edit_txt}{wait_txt}"
         )
 
     # --- Главное меню ⋯ ---
 
     def _on_show_main_menu(self) -> None:
-        L = self.lang
-        menu = QMenu(self)
+        """Главное меню «⋯» (сборка — в ui/controllers/menu_controller.py).
 
-        a_guitar = menu.addAction(
-            icon("guitar", "#ede9fe" if self.guitar_mode else "#f5eee6", 16),
-            self._safe_tr("guitar_mode", "За гитарой (G)", "Guitar Mode (G)"),
-        )
-        a_guitar.setCheckable(True)
-        a_guitar.setChecked(self.guitar_mode)
-        a_guitar.triggered.connect(lambda checked: self.btn_guitar_mode.setChecked(checked))
-
-        a_focus = menu.addAction(
-            icon("maximize", "#10b981" if self.focus_mode else "#f5eee6", 16),
-            self._safe_tr("focus_mode", "Режим фокуса (F11)", "Focus Mode (F11)"),
-        )
-        a_focus.setCheckable(True)
-        a_focus.setChecked(self.focus_mode)
-        a_focus.triggered.connect(self._set_focus_mode)
-
-        menu.addSeparator()
-
-        a_mixer = menu.addAction(
-            icon("sliders", "#f5eee6", 16),
-            self._safe_tr("btn_mixer", "Микшер", "Mixer"),
-        )
-        a_mixer.setCheckable(True)
-        a_mixer.setChecked(self.mixer_panel.isVisible())
-        a_mixer.toggled.connect(self.mixer_panel.setVisible)
-
-        a_settings = menu.addAction(
-            icon("settings", "#f5eee6", 16),
-            "Звук и SoundFont…" if L == "ru" else "Audio & SoundFont…",
-        )
-        a_settings.triggered.connect(self._on_open_settings)
-
-        a_lang = menu.addAction(
-            icon("languages", "#f5eee6", 16),
-            f"Язык: {'RU → EN' if L == 'ru' else 'EN → RU'}" if L == "ru" else f"Language: {'EN → RU' if L == 'en' else 'RU → EN'}",
-        )
-        a_lang.triggered.connect(self._on_toggle_language)
-
-        menu.addSeparator()
-
-        a_donate = menu.addAction(
-            icon("heart", "#fb7185", 16),
-            self._safe_tr("donate", "Поддержать проект", "Support project"),
-        )
-        a_donate.triggered.connect(self._on_open_donate_dialog)
-
-        menu.exec(self.btn_main_menu.mapToGlobal(self.btn_main_menu.rect().bottomLeft()))
+        Пункты: guitar_mode, focus_mode — иконка icon("maximize") и переключатель
+        _set_focus_mode, микшер, язык, поддержка проекта.
+        """
+        ctrl = getattr(self, "menu_ctrl", None) or MenuController(self)
+        ctrl.show_main_menu()
 
     # --- Меню ---
 
@@ -1306,59 +1365,8 @@ class MainWindow(QMainWindow):
         )
         a_metro.triggered.connect(self._on_cycle_metro_mode)
 
-        # B5.4: «Отсчёт и разгон» — длина 0/1/2/4 такта, клики или музыкальный разгон, повтор петли
-        ci_menu = menu.addMenu(
-            icon("timer", "#f5eee6", 16),
-            self._safe_tr("count_in_menu", "Отсчёт и разгон", "Count-in & pre-roll"),
-        )
-        bars_group = QActionGroup(ci_menu)
-        bars_group.setExclusive(True)
-        for key, ru_fb, en_fb, bars_val in (
-            ("count_in_bars_0", "Отсчёт: Выкл", "Count-in: Off", 0),
-            ("count_in_bars_1", "Отсчёт: 1 такт", "Count-in: 1 bar", 1),
-            ("count_in_bars_2", "Отсчёт: 2 такта", "Count-in: 2 bars", 2),
-            ("count_in_bars_4", "Отсчёт: 4 такта", "Count-in: 4 bars", 4),
-        ):
-            act = ci_menu.addAction(self._safe_tr(key, ru_fb, en_fb))
-            act.setCheckable(True)
-            act.setChecked(self.count_in_bars == bars_val)
-            bars_group.addAction(act)
-            act.triggered.connect(lambda _=False, b=bars_val: self._on_count_in_bars_selected(b))
-        ci_menu.addSeparator()
-        mode_group = QActionGroup(ci_menu)
-        mode_group.setExclusive(True)
-        for key, ru_fb, en_fb, mode_val in (
-            (
-                "count_in_mode_clicks",
-                "Режим: клики метронома",
-                "Mode: metronome clicks",
-                "clicks",
-            ),
-            (
-                "count_in_mode_preroll",
-                "Режим: музыкальный разгон (такт A − 1)",
-                "Mode: musical pre-roll (bar A − 1)",
-                "preroll",
-            ),
-        ):
-            act = ci_menu.addAction(self._safe_tr(key, ru_fb, en_fb))
-            act.setCheckable(True)
-            act.setChecked(self.count_in_mode == mode_val)
-            mode_group.addAction(act)
-            act.triggered.connect(lambda _=False, m=mode_val: self._on_count_in_mode_selected(m))
-        ci_menu.addSeparator()
-        loop_group = QActionGroup(ci_menu)
-        loop_group.setExclusive(True)
-        for key, ru_fb, en_fb, loop_val in (
-            ("count_in_loop_first", "Разгон только на 1-м круге", "Pre-roll on 1st pass only", "first"),
-            ("count_in_loop_every", "Разгон на каждом круге", "Pre-roll on every pass", "every"),
-            ("count_in_loop_off", "Без отсчёта", "No count-in", "off"),
-        ):
-            act = ci_menu.addAction(self._safe_tr(key, ru_fb, en_fb))
-            act.setCheckable(True)
-            act.setChecked(self.count_in_loop_mode == loop_val)
-            loop_group.addAction(act)
-            act.triggered.connect(lambda _=False, lm=loop_val: self._on_count_in_loop_selected(lm))
+        # B5.4: «Отсчёт и разгон» (сборка — в ui/controllers/count_in_controller.py)
+        (getattr(self, "count_in_ctrl", None) or CountInController(self)).build_submenu(menu)
 
         wa = QWidgetAction(menu)
         w_box = QWidget()
@@ -1427,123 +1435,40 @@ class MainWindow(QMainWindow):
         wa_sync.setDefaultWidget(s_box)
         menu.addAction(wa_sync)
 
-        # C1: привязка MP3/WAV — привязать / отвязать / сдвиг ±10 мс
-        mp3_menu = menu.addMenu(
-            icon("music", "#f5eee6", 16),
-            self._safe_tr("mp3_menu_title", "MP3 / оригинал", "MP3 / original"),
-        )
-        a_attach = mp3_menu.addAction(
-            icon("upload", "#f5eee6", 16),
-            self._safe_tr("mp3_menu_attach", "Привязать MP3…", "Attach MP3…"),
-        )
-        a_attach.triggered.connect(self._on_mp3_attach_dialog)
-        a_detach = mp3_menu.addAction(
-            icon("trash", "#fca5a5", 16),
-            self._safe_tr("mp3_menu_detach", "Отвязать MP3", "Detach MP3"),
-        )
-        a_detach.triggered.connect(self._on_mp3_detach)
-        mp3_menu.addSeparator()
+        # C1: привязка MP3/WAV — привязать / отвязать / сдвиг ±10 мс.
+        # Сборка подменю — в ui/controllers/menu_controller.py (build_mp3_submenu):
+        # пункты sync_menu_toggle (setCheckable(True), слот _on_toggle_sync_edit_mode),
+        # sync_menu_reset (слот _on_reset_sync_points), авто-оценка сдвига MP3.
+        menu_ctrl = getattr(self, "menu_ctrl", None) or MenuController(self)
+        menu_ctrl.build_mp3_submenu(menu)
 
-        wa_mp3 = QWidgetAction(mp3_menu)
-        m_box = QWidget()
-        mbl = QHBoxLayout(m_box)
-        mbl.setContentsMargins(14, 4, 14, 4)
-        mbl.setSpacing(6)
-        lbl_mp3 = QLabel()
-        mbl.addWidget(lbl_mp3)
-
-        def _refresh_mp3_label() -> None:
-            base = self._safe_tr("mp3_offset_lbl", "Сдвиг MP3", "MP3 offset")
-            if L == "ru":
-                lbl_mp3.setText(f"{base}: {self.mp3_offset_ms:+d} мс")
-            else:
-                lbl_mp3.setText(f"{base}: {self.mp3_offset_ms:+d} ms")
-
-        _refresh_mp3_label()
-        for delta, text in ((-10, "-10"), (10, "+10")):
-            b = QPushButton(text)
-            b.setFocusPolicy(Qt.NoFocus)
-            b.clicked.connect(
-                lambda _=False, d=delta: (self._change_mp3_offset(d), _refresh_mp3_label())
-            )
-            mbl.addWidget(b)
-        wa_mp3.setDefaultWidget(m_box)
-        mp3_menu.addAction(wa_mp3)
-
-        # C2: редактор опорных точек синхронизации
-        mp3_menu.addSeparator()
-        a_sync_edit = mp3_menu.addAction(
-            icon("sliders", "#10b981" if self.sync_edit_mode else "#f5eee6", 16),
-            self._safe_tr(
-                "sync_menu_toggle",
-                "Редактировать точки синхронизации",
-                "Edit sync points",
-            ),
-        )
-        a_sync_edit.setCheckable(True)
-        a_sync_edit.setChecked(bool(self.sync_edit_mode))
-        a_sync_edit.triggered.connect(self._on_toggle_sync_edit_mode)
-        a_sync_reset = mp3_menu.addAction(
-            icon("rotate-ccw", "#f5eee6", 16),
-            self._safe_tr(
-                "sync_menu_reset",
-                "Сбросить точки синхронизации",
-                "Reset sync points",
-            ),
-        )
-        a_sync_reset.triggered.connect(lambda _=False: self._on_reset_sync_points())
-        # C3.3: авто-оценка начального сдвига mp3_offset_ms по пикам атак
-        a_auto_offset = mp3_menu.addAction(
-            icon("target", "#10b981", 16),
-            self._safe_tr(
-                "sync_auto_offset", "Авто-оценка сдвига MP3", "Auto-estimate MP3 offset"
-            ),
-        )
-        a_auto_offset.setToolTip(
-            self._safe_tr(
-                "sync_auto_offset_hint",
-                "Найти сдвиг по пикам атак (±15 с)",
-                "Align by attack peaks (±15 s)",
-            )
-        )
-        a_auto_offset.triggered.connect(lambda _=False: self._on_auto_align_mp3())
+        # E2 (v3.0.0): подменю «Feedback Mode» (вкл/выкл, режим, допуск, задержка)
+        (getattr(self, "menu_ctrl", None) or MenuController(self)).build_feedback_submenu(menu)
 
         menu.exec(self.btn_audio_menu.mapToGlobal(self.btn_audio_menu.rect().bottomLeft()))
 
     # --- B5.4: отсчёт (Count-in) и умный разгон петли ---
 
     def _save_count_in_settings(self) -> None:
-        try:
-            self.storage.save_count_in_settings(
-                self.count_in_bars, self.count_in_mode, self.count_in_loop_mode
-            )
-        except OSError:
-            pass
+        ctrl = getattr(self, "count_in_ctrl", None) or CountInController(self)
+        ctrl.save_settings()
 
     def _on_count_in_bars_selected(self, bars: int) -> None:
-        self.count_in_bars = clamp_count_in_bars(bars)
-        self.lead_in_bars = self.count_in_bars
-        self.preroll_enabled = self.count_in_bars > 0 and self.count_in_loop_mode != "off"
-        self._save_count_in_settings()
-        self._apply_transport_settings()
-        self._update_mix_summary()
+        ctrl = getattr(self, "count_in_ctrl", None) or CountInController(self)
+        ctrl.on_bars_selected(bars)
 
     def _on_count_in_mode_selected(self, mode: str) -> None:
-        self.count_in_mode = "preroll" if mode == "preroll" else "clicks"
-        self._save_count_in_settings()
-        self._apply_transport_settings()
-        self._update_mix_summary()
+        ctrl = getattr(self, "count_in_ctrl", None) or CountInController(self)
+        ctrl.on_mode_selected(mode)
 
     def _on_count_in_loop_selected(self, loop_mode: str) -> None:
-        self.count_in_loop_mode = loop_mode if loop_mode in ("first", "every", "off") else "first"
-        self.preroll_enabled = self.count_in_bars > 0 and self.count_in_loop_mode != "off"
-        self._save_count_in_settings()
-        self._apply_transport_settings()
-        self._update_mix_summary()
+        ctrl = getattr(self, "count_in_ctrl", None) or CountInController(self)
+        ctrl.on_loop_selected(loop_mode)
 
     def _on_preroll_toggled(self, checked: bool) -> None:
         """Legacy-обёртка: вкл/выкл отсчёта переключателем (0 тактов / «Без отсчёта»)."""
-        self._on_count_in_loop_selected("first" if checked else "off")
+        ctrl = getattr(self, "count_in_ctrl", None) or CountInController(self)
+        ctrl.on_preroll_toggled(checked)
 
     def _on_toggle_guitar_mode(self, active: bool) -> None:
         self.guitar_mode = bool(active)
@@ -1606,11 +1531,22 @@ class MainWindow(QMainWindow):
         t = self.transport
         if t is None:
             return
+        # E1 (v3.0.0): задержка входа AudioIn живёт отдельно (OffsetConfig.input_offset_ms)
+        try:
+            t.set_input_offset_ms(int(self.storage.load_input_settings().get("input_offset_ms", 0) or 0))
+        except Exception:
+            pass
+        # E2 (v3.0.0): Wait Mode — переносим режим на новый Transport
+        try:
+            t.set_wait_mode(bool(getattr(self, "wait_mode", False)))
+        except Exception:
+            pass
         try:
             t.mp3_ready.connect(self._on_mp3_ready_ui)
             t.mp3_progress.connect(self._on_mp3_progress_ui)
             t.mp3_error.connect(self._on_mp3_error_ui)
             t.peaks_ready.connect(self._on_peaks_ready_ui)
+            t.bank_error.connect(self._on_bank_error_ui)
         except Exception:
             pass
         # Текущий баланс слайдера переносим на новый микшер
@@ -1707,6 +1643,17 @@ class MainWindow(QMainWindow):
         self.mixer_panel.mp3_panel.set_error(payload)
         self.mixer_panel.mp3_panel.set_sync_available(False)
 
+    def _on_bank_error_ui(self, payload: str) -> None:
+        """C3.5: банк .sf2 не загрузился — играет встроенный синтезатор, показываем подсказку."""
+        self.warn_lbl.setText(
+            self._safe_tr(
+                "sf2_load_failed",
+                "SoundFont не загрузился — играет встроенный синтезатор. Проверьте файл банка в разделе «Звук».",
+                "SoundFont failed to load — using the built-in synth. Check the bank file in the Audio section.",
+            )
+        )
+        self.warn_banner.setVisible(True)
+
     def _set_mp3_offset(self, ms: int) -> None:
         self.mp3_offset_ms = int(ms)
         if self.transport is not None:
@@ -1781,73 +1728,39 @@ class MainWindow(QMainWindow):
             sync_peaks()
 
     def _on_minimap_sync_map_changed(self, sync_map) -> None:
-        """Пользователь подвинул точки на мини-карте — обновляем транспорт."""
-        if self.transport is not None:
-            try:
-                self.transport.set_sync_map(sync_map)
-            except Exception:
-                pass
-        self._update_mix_summary()
+        """Пользователь подвинул точки на мини-карте — обновляем транспорт.
+
+        Делегирует в SyncController: transport.set_sync_map + пересчёт статус-бара.
+        """
+        ctrl = getattr(self, "sync_ctrl", None) or SyncController(self)
+        ctrl.on_minimap_sync_map_changed(sync_map)
 
     def _on_toggle_sync_edit_mode(self, checked: bool) -> None:
+        # как в v2.0: пункт меню идёт через _set_sync_edit_mode (его можно подменить)
         self._set_sync_edit_mode(bool(checked))
 
     def _set_sync_edit_mode(self, enabled: bool) -> None:
-        """Включает/выключает режим редактирования точек синхронизации."""
-        enabled = bool(enabled)
-        if enabled:
-            t = self.transport
-            if t is None or not getattr(t, "mp3_available", False):
-                self.sync_edit_mode = False
-                self.minimap.set_sync_editing_enabled(False)
-                self._sync_panel_sync_checkbox(False)
-                self.warn_lbl.setText(
-                    self._safe_tr("sync_need_mp3", "Сначала привяжите MP3", "Attach an MP3 first")
-                )
-                self.warn_banner.setVisible(True)
-                self._sync_minimap_zoom_controls()
-                self._update_mix_summary()
-                return
-        self.sync_edit_mode = enabled
-        self._sync_panel_sync_checkbox(enabled)
-        self.minimap.set_sync_editing_enabled(enabled)
-        if enabled:
-            self._sync_sync_overlay_from_transport()
-            update_tab_env = getattr(self, "_update_tab_peak_envelope", None)
-            if callable(update_tab_env):
-                update_tab_env()
-            sync_peaks = getattr(self, "_sync_peaks_to_minimap", None)
-            if callable(sync_peaks):
-                sync_peaks()
-        self._sync_minimap_zoom_controls()
-        self._update_mix_summary()
+        """Включает/выключает режим редактирования точек синхронизации.
+
+        Делегирует в SyncController (minimap.set_sync_editing_enabled и др.).
+        """
+        ctrl = getattr(self, "sync_ctrl", None) or SyncController(self)
+        ctrl.set_edit_mode(enabled)
 
     def _sync_panel_sync_checkbox(self, checked: bool) -> None:
         """C3.4: держит чекбокс «Синхронизация» в панели MP3 в актуальном состоянии."""
-        panel = getattr(getattr(self, "mixer_panel", None), "mp3_panel", None)
-        if panel is None:
-            return
-        setter = getattr(panel, "set_sync_checked", None)
-        if callable(setter):
-            try:
-                setter(bool(checked))
-            except Exception:
-                pass
+        ctrl = getattr(self, "sync_ctrl", None) or SyncController(self)
+        ctrl.sync_panel_checkbox(checked)
 
     def _on_sync_toggle_ui(self, checked: bool) -> None:
         """C3.4: чекбокс «Синхронизация» в панели MP3."""
+        # как в v2.0: слот идёт через _set_sync_edit_mode (его можно подменить)
         self._set_sync_edit_mode(bool(checked))
 
     def _on_reset_sync_points(self) -> None:
         """Сброс всех опорных точек (карта снова identity)."""
-        if self.transport is not None:
-            try:
-                self.transport.set_sync_map(SyncMap())
-            except Exception:
-                pass
-        self.minimap.set_sync_map(SyncMap())
-        self._last_sync_point_index = -1
-        self._update_mix_summary()
+        ctrl = getattr(self, "sync_ctrl", None) or SyncController(self)
+        ctrl.reset_points()
 
     # --- C3.3: пики Tab/MP3 на мини-карте и авто-оценка сдвига MP3 ---
 
@@ -2486,9 +2399,28 @@ class MainWindow(QMainWindow):
     # --- Настройки ---
 
     def _on_open_settings(self) -> None:
-        dlg = SettingsDialog(self.storage, self.audio_cfg, parent=self)
+        # E1/E2 (v3.0.0): AudioIn постоянный (создан в __init__), диалог только
+        # запускает/останавливает захват; если audio_in почему-то нет — диалог
+        # создаст свой временный.
+        dlg = SettingsDialog(self.storage, self.audio_cfg, parent=self, audio_in=self.audio_in)
         if dlg.exec() != QDialog.Accepted:
             return
+        # E1: диалог мог пересчитать input_offset_ms (Quick Ping Check)
+        try:
+            if self.transport is not None:
+                self.transport.set_input_offset_ms(
+                    int(self.storage.load_input_settings().get("input_offset_ms", 0) or 0)
+                )
+        except Exception:
+            pass
+        # E2: тот же input_offset_ms — в анализатор Feedback Mode
+        try:
+            if getattr(self, "feedback", None) is not None:
+                self.feedback.set_input_offset_ms(
+                    int(self.storage.load_input_settings().get("input_offset_ms", 0) or 0)
+                )
+        except Exception:
+            pass
         if dlg.installed_bank_path:
             if self.transport is not None:
                 self._stop_playback()
@@ -3310,6 +3242,16 @@ class MainWindow(QMainWindow):
     def _on_toggle_play(self) -> None:
         if self.transport is None:
             return
+        # E2 (v3.0.0): Wait Mode, таймаут — Play продолжает воспроизведение
+        if getattr(self.transport, "waiting", False) and getattr(self, "_wait_prompt", False):
+            self._wait_prompt = False
+            try:
+                self.transport.resume_from_wait()
+            except Exception:
+                pass
+            self._arm_next_wait_point()
+            self._update_mix_summary()
+            return
         if self.transport.is_playing:
             self._stop_playback()
         else:
@@ -3404,41 +3346,27 @@ class MainWindow(QMainWindow):
 
     def _handle_focus_hotkey(self, key: int, auto_repeat: bool) -> bool:
         """B5.5: F11 — вход/выход режима фокуса; Esc — выход только из активного фокуса."""
-        if auto_repeat:
-            return False
-        if key == Qt.Key_F11:
-            self._toggle_focus_mode()
-            return True
-        if key == Qt.Key_Escape and self.focus_mode:
-            self._exit_focus_mode()
-            return True
-        return False
+        ctrl = getattr(self, "focus_ctrl", None) or FocusController(self)
+        return ctrl.handle_hotkey(key, auto_repeat)
 
     def _toggle_focus_mode(self) -> None:
-        self._set_focus_mode(not self.focus_mode)
+        ctrl = getattr(self, "focus_ctrl", None) or FocusController(self)
+        ctrl.toggle()
 
     def _exit_focus_mode(self) -> bool:
         """Возвращает True, если режим фокуса был активен и выключен."""
-        if not self.focus_mode:
-            return False
-        self._set_focus_mode(False)
-        return True
+        ctrl = getattr(self, "focus_ctrl", None) or FocusController(self)
+        return ctrl.exit()
 
     def _set_focus_mode(self, enabled: bool) -> None:
         """B5.5: нижний док скрывается/показывается через setVisible (= hide/show).
 
         Виджеты и layout не пересоздаются, геометрия и состояние окна
         (normal/maximized) не меняются — поэтому режим одинаково корректен
-        на 1366×768 и 1920×1080.
+        на 1366×768 и 1920×1080. Логика — в FocusController.
         """
-        enabled = bool(enabled)
-        if enabled == self.focus_mode:
-            return
-        self.focus_mode = enabled
-        dock = getattr(self, "bottom_dock", None)
-        if dock is not None:
-            dock.setVisible(not enabled)
-        self._update_mix_summary()
+        ctrl = getattr(self, "focus_ctrl", None) or FocusController(self)
+        ctrl.set_enabled(enabled)
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -3595,9 +3523,475 @@ class MainWindow(QMainWindow):
         if self.segments:
             self.minimap.mark_error(self.current_seg_idx)
 
+    # --- E2 (v3.0.0): Feedback Mode — обратная связь от реальной игры ---
+
+    def _feedback_position_provider(self) -> int:
+        """Текущая позиция Song в сэмплах (конец анализируемого окна)."""
+        t = getattr(self, "transport", None)
+        if t is None:
+            return 0
+        try:
+            return int(t.audible_sample_pos)
+        except Exception:
+            return 0
+
+    def _feedback_expected_provider(self, start_sample: int, end_sample: int):
+        """Эталон для окна [start_sample, end_sample): ноты активной дорожки табулатуры."""
+        handle = getattr(self, "song_handle", None)
+        if handle is None:
+            return []
+        try:
+            song = handle.get_song()
+        except Exception:
+            return []
+        try:
+            events = expected_from_song(
+                song,
+                int(getattr(self, "active_track_idx", 0) or 0),
+                int(start_sample),
+                int(end_sample),
+                sample_rate=int(getattr(song, "sample_rate", 48000) or 48000),
+            )
+        except Exception:
+            events = []
+        self._feedback_expected = events
+        self._feedback_window = (int(start_sample), int(end_sample))
+        return events
+
+    def _save_feedback_settings(self) -> None:
+        try:
+            self.storage.save_feedback_settings(
+                self.feedback_mode,
+                self.feedback_tolerance_ms,
+                self.feedback_chunk_seconds,
+                wait_mode=bool(getattr(self, "wait_mode", False)),
+                wait_timeout_sec=float(getattr(self, "wait_timeout_sec", 5.0)),
+            )
+        except Exception:
+            pass
+
+    def _set_feedback_overlays(self, enabled: bool) -> None:
+        for w in (
+            getattr(self, "scrolltrack", None),
+            getattr(self, "scrolltrack_b", None),
+            getattr(self, "fretboard", None),
+        ):
+            if w is None:
+                continue
+            try:
+                w.set_feedback_enabled(enabled)
+                if not enabled:
+                    w.clear_feedback_results()
+            except Exception:
+                pass
+        scale = getattr(self, "feedback_scale", None)
+        if scale is not None:
+            try:
+                scale.setVisible(enabled)
+                if not enabled:
+                    scale.clear()
+            except Exception:
+                pass
+
+    def _on_feedback_toggled(self, checked: bool) -> None:
+        """Вкл/выкл Feedback Mode: анализатор + оверлеи + шкала."""
+        enabled = bool(checked)
+        self.feedback_enabled = enabled
+        fb = getattr(self, "feedback", None)
+        if fb is not None:
+            try:
+                fb.set_chunk_seconds(self.feedback_chunk_seconds)
+                fb.set_mode(self.feedback_mode)
+                fb.set_tolerance_ms(self.feedback_tolerance_ms)
+                fb.set_enabled(enabled)
+            except Exception:
+                pass
+        self._set_feedback_overlays(enabled)
+        timer = getattr(self, "_feedback_timer", None)
+        if timer is not None:
+            try:
+                if enabled:
+                    timer.start()
+                else:
+                    timer.stop()
+            except Exception:
+                pass
+        if enabled and fb is not None and not getattr(fb, "available", True):
+            try:
+                self.pos_lbl.setText(
+                    "Feedback: librosa недоступна (light-профиль)"
+                    if self.lang == "ru"
+                    else "Feedback: librosa not available (light profile)"
+                )
+            except Exception:
+                pass
+        self._save_feedback_settings()
+
+    def _on_feedback_mode_selected(self, mode: str) -> None:
+        self.feedback_mode = mode if mode in ("auto", "mono", "chord") else "auto"
+        fb = getattr(self, "feedback", None)
+        if fb is not None:
+            try:
+                fb.set_mode(self.feedback_mode)
+            except Exception:
+                pass
+        self._save_feedback_settings()
+
+    def _on_feedback_tolerance_selected(self, ms: int) -> None:
+        try:
+            self.feedback_tolerance_ms = max(10, min(300, int(ms)))
+        except (TypeError, ValueError):
+            self.feedback_tolerance_ms = 50
+        fb = getattr(self, "feedback", None)
+        if fb is not None:
+            try:
+                fb.set_tolerance_ms(self.feedback_tolerance_ms)
+            except Exception:
+                pass
+        scale = getattr(self, "feedback_scale", None)
+        if scale is not None:
+            try:
+                scale.set_tolerance(int(self.feedback_tolerance_ms))
+            except Exception:
+                pass
+        self._save_feedback_settings()
+
+    def _on_feedback_chunk_selected(self, sec: int) -> None:
+        try:
+            val = min((2.0, 4.0, 8.0), key=lambda c: abs(c - float(sec)))
+        except (TypeError, ValueError):
+            val = 2.0
+        self.feedback_chunk_seconds = float(val)
+        fb = getattr(self, "feedback", None)
+        if fb is not None:
+            try:
+                fb.set_chunk_seconds(self.feedback_chunk_seconds)
+            except Exception:
+                pass
+        self._save_feedback_settings()
+
+    def _feedback_attach_beats(self, comps) -> None:
+        """Привязка результатов сравнения к дорожке: sample → beat (видимое окно)."""
+        try:
+            win_start = int(self._feedback_window[0]) if self._feedback_window else 0
+        except Exception:
+            win_start = 0
+        starts = getattr(self, "sample_starts", None) or []
+        offsets = getattr(self, "beat_offsets", None) or []
+        segs = getattr(self, "segments", None) or []
+        for c in comps:
+            try:
+                sample_abs = win_start + int(getattr(c, "sample", 0) or 0)
+                if starts and segs:
+                    _idx, beat = sample_to_segment_and_beat(sample_abs, starts, offsets, segs)
+                    c.beat = float(beat)
+                else:
+                    c.beat = 0.0
+            except Exception:
+                c.beat = 0.0
+
+    def _on_feedback_tick(self) -> None:
+        """Раз в 500 мс: результаты анализа → шкала, оверлей табов, кольца грифа."""
+        if not getattr(self, "feedback_enabled", False):
+            return
+        fb = getattr(self, "feedback", None)
+        if fb is None:
+            return
+        try:
+            results = fb.poll()
+        except Exception:
+            return
+        if not results:
+            return
+        last = results[-1]
+        comps = list(getattr(last, "comparisons", None) or [])
+        self._feedback_attach_beats(comps)
+        st = getattr(self, "scrolltrack", None)
+        if st is not None:
+            try:
+                st.set_feedback_results(comps)
+            except Exception:
+                pass
+        fbw = getattr(self, "fretboard", None)
+        if fbw is not None:
+            try:
+                fbw.set_feedback_results(comps)
+            except Exception:
+                pass
+        scale = getattr(self, "feedback_scale", None)
+        if scale is not None:
+            devs = [
+                float(c.deviation_ms)
+                for c in comps
+                if str(getattr(c, "status", "")) in ("early", "ok", "late")
+            ]
+            if devs:
+                scale.set_deviation(sum(devs) / float(len(devs)))
+            if comps:
+                ok_n = sum(1 for c in comps if str(getattr(c, "status", "")) == "ok")
+                scale.set_precision(ok_n / float(len(comps)))
+
+    # --- E2 (v3.0.0): Wait Mode — пошаговый режим (музыка ждёт правильную ноту) ---
+
+    def _wait_expected_at(self, sample):
+        """Ожидаемая нота в точке ожидания (первое событие эталона от sample)."""
+        handle = getattr(self, "song_handle", None)
+        if handle is None or sample is None:
+            return None
+        try:
+            song = handle.get_song()
+            sr = int(getattr(song, "sample_rate", 48000) or 48000)
+            s = int(sample)
+            events = expected_from_song(
+                song,
+                int(getattr(self, "active_track_idx", 0) or 0),
+                s,
+                s + int(0.5 * sr),
+                sample_rate=sr,
+            )
+            return events[0] if events else None
+        except Exception:
+            return None
+
+    def _arm_next_wait_point(self) -> None:
+        """Поставить следующую точку ожидания (ближайшая нота после текущей позиции)."""
+        t = getattr(self, "transport", None)
+        if t is None or not getattr(self, "wait_mode", False):
+            return
+        handle = getattr(self, "song_handle", None)
+        if handle is None:
+            return
+        try:
+            song = handle.get_song()
+            sr = int(getattr(song, "sample_rate", 48000) or 48000)
+            start = int(t.audible_sample_pos) + 1
+            events = expected_from_song(
+                song,
+                int(getattr(self, "active_track_idx", 0) or 0),
+                start,
+                start + sr * 4,
+                sample_rate=sr,
+            )
+            if not events:
+                t.clear_wait_point()
+                return
+            t.set_wait_point(start + int(events[0].sample))
+        except Exception:
+            pass
+
+    def _on_wait_correct(self) -> None:
+        """Callback WaitGuard (из фонового потока): сыграна нужная нота — только флаг."""
+        self._wait_correct = True
+
+    def _on_wait_timeout(self) -> None:
+        """Callback WaitGuard (из фонового потока): таймаут — только флаг."""
+        self._wait_timed_out = True
+
+    def _highlight_wait_note(self, expected, wait_sample) -> None:
+        """Подсветить «следующую ноту» (жёлтая рамка на табах, жёлтое кольцо на грифе)."""
+        if expected is None:
+            return
+        try:
+            abs_sample = int(wait_sample) + int(getattr(expected, "sample", 0) or 0)
+            self._wait_note_abs = abs_sample
+            starts = getattr(self, "sample_starts", None) or []
+            offsets = getattr(self, "beat_offsets", None) or []
+            segs = getattr(self, "segments", None) or []
+            beat = 0.0
+            if starts and segs:
+                _idx, beat = sample_to_segment_and_beat(abs_sample, starts, offsets, segs)
+            st = int(getattr(expected, "string", 0) or 0)
+            fr = int(getattr(expected, "fret", 0) or 0)
+            if st:
+                for w in (getattr(self, "scrolltrack", None), getattr(self, "scrolltrack_b", None)):
+                    if w is not None:
+                        try:
+                            w.set_wait_note(beat, st, fr)
+                        except Exception:
+                            pass
+                fbw = getattr(self, "fretboard", None)
+                if fbw is not None:
+                    try:
+                        fbw.set_wait_note(st, fr)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def _clear_wait_ui(self) -> None:
+        self._wait_note_abs = None
+        for w in (
+            getattr(self, "scrolltrack", None),
+            getattr(self, "scrolltrack_b", None),
+            getattr(self, "fretboard", None),
+        ):
+            if w is None:
+                continue
+            try:
+                w.clear_wait_note()
+            except Exception:
+                pass
+
+    def _on_wait_tick(self) -> None:
+        """Wait Mode: достигли точки → ждём ноту (WaitGuard); сыграл → продолжаем."""
+        if not (getattr(self, "wait_mode", False) and getattr(self, "feedback_enabled", False)):
+            return
+        t = getattr(self, "transport", None)
+        if t is None:
+            return
+        guard = getattr(self, "wait_guard", None)
+        try:
+            waiting = bool(t.waiting)
+        except Exception:
+            waiting = False
+        if waiting:
+            if not self._wait_active and not self._wait_prompt:
+                exp = self._wait_expected_at(t.wait_sample)
+                self._wait_correct = False
+                self._wait_timed_out = False
+                started = False
+                if guard is not None and exp is not None:
+                    try:
+                        guard.set_timeout(self.wait_timeout_sec)
+                        started = guard.start(exp)
+                    except Exception:
+                        started = False
+                self._wait_active = True
+                self._wait_prompt = not started
+                self._highlight_wait_note(exp, t.wait_sample)
+                self._update_mix_summary()
+            if self._wait_correct:
+                self._wait_correct = False
+                if guard is not None:
+                    try:
+                        guard.stop()
+                    except Exception:
+                        pass
+                try:
+                    t.resume_from_wait()
+                except Exception:
+                    pass
+                self._wait_active = False
+                self._wait_prompt = False
+                self._clear_wait_ui()
+                self._arm_next_wait_point()
+                self._update_mix_summary()
+            elif self._wait_timed_out:
+                self._wait_timed_out = False
+                if guard is not None:
+                    try:
+                        guard.stop()
+                    except Exception:
+                        pass
+                # Таймаут: подсказка «Нажмите Play, чтобы продолжить» (Play продолжит)
+                self._wait_active = False
+                self._wait_prompt = True
+                self._update_mix_summary()
+        else:
+            if self._wait_active or self._wait_prompt:
+                if guard is not None:
+                    try:
+                        guard.stop()
+                    except Exception:
+                        pass
+                self._wait_active = False
+                self._wait_prompt = False
+                self._clear_wait_ui()
+                self._update_mix_summary()
+            # Играем, а точки ожидания ещё нет — ставим следующую ноту
+            if getattr(t, "is_playing", False) and t.wait_sample is None:
+                self._arm_next_wait_point()
+
+    def _on_wait_mode_toggled(self, checked: bool) -> None:
+        """Тумблер Wait Mode: работает только при включённом Feedback Mode."""
+        enabled = bool(checked)
+        if enabled and not getattr(self, "feedback_enabled", False):
+            self.wait_mode = False
+            try:
+                self.warn_lbl.setText(
+                    self._safe_tr(
+                        "wait_need_feedback", "Сначала включите Feedback Mode", "Enable Feedback Mode first"
+                    )
+                )
+                self.warn_banner.setVisible(True)
+            except Exception:
+                pass
+            return
+        self.wait_mode = enabled
+        t = getattr(self, "transport", None)
+        if t is not None:
+            try:
+                t.set_wait_mode(enabled)
+                if not enabled:
+                    t.clear_wait_point()
+            except Exception:
+                pass
+        guard = getattr(self, "wait_guard", None)
+        if not enabled:
+            if guard is not None:
+                try:
+                    guard.stop()
+                except Exception:
+                    pass
+            self._wait_active = False
+            self._wait_prompt = False
+            self._clear_wait_ui()
+        timer = getattr(self, "_wait_timer", None)
+        if timer is not None:
+            try:
+                if enabled:
+                    timer.start()
+                else:
+                    timer.stop()
+            except Exception:
+                pass
+        if enabled:
+            self._arm_next_wait_point()
+        self._save_feedback_settings()
+        self._update_mix_summary()
+
+    def _on_wait_timeout_selected(self, sec: int) -> None:
+        try:
+            val = min((3.0, 5.0, 10.0), key=lambda c: abs(c - float(sec)))
+        except (TypeError, ValueError):
+            val = 5.0
+        self.wait_timeout_sec = float(val)
+        guard = getattr(self, "wait_guard", None)
+        if guard is not None:
+            try:
+                guard.set_timeout(self.wait_timeout_sec)
+            except Exception:
+                pass
+        self._save_feedback_settings()
+
     def closeEvent(self, event) -> None:
         self._stop_scrub()
         self._stop_playback()
+        # E1/E2 (v3.0.0): закрытие окна — гасим анализатор Feedback Mode и захват входа
+        guard = getattr(self, "wait_guard", None)
+        if guard is not None:
+            try:
+                guard.stop()
+            except Exception:
+                pass
+        wait_timer = getattr(self, "_wait_timer", None)
+        if wait_timer is not None:
+            try:
+                wait_timer.stop()
+            except Exception:
+                pass
+        fb = getattr(self, "feedback", None)
+        if fb is not None:
+            try:
+                fb.shutdown()
+            except Exception:
+                pass
+        audio_in = getattr(self, "audio_in", None)
+        if audio_in is not None:
+            try:
+                audio_in.shutdown()
+            except Exception:
+                pass
         self.perf.flush()
         if self.transport is not None:
             self.storage.save_practice_session(self.transport.session)
