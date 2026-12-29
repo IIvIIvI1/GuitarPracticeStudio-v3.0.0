@@ -1,8 +1,14 @@
 """MenuController (v3.0.0): сборка меню MainWindow.
 
-Вынесено из MainWindow: главное меню «⋯» и подменю «MP3 / оригинал»
-(привязать/отвязать, сдвиг ±10 мс, редактор точек, сброс, авто-оценка сдвига).
+Вынесено из MainWindow:
+  * главное меню «⋯» (редкие пункты: «За гитарой», фокус, микшер, звук/SoundFont,
+    язык, поддержка проекта);
+  * «Учитель» (Фаза 2) — Feedback Mode, Wait Mode, допуск, таймаут, режим анализа;
+  * «Синхронизация MP3» (Фаза 2) — привязать/отвязать, сдвиг ±10 мс, точки, сброс,
+    авто-оценка сдвига;
+  * «Вид» (Фаза 2) — режим фокуса, зум мини-карты, скроллбар, режим новичка.
 Подменю «Отсчёт и разгон» строит CountInController.build_submenu.
+Старые build_mp3_submenu / build_feedback_submenu оставлены для совместимости.
 """
 
 from __future__ import annotations
@@ -84,16 +90,107 @@ class MenuController:
 
         menu.exec(win.btn_main_menu.mapToGlobal(win.btn_main_menu.rect().bottomLeft()))
 
+    # --- v3.0.0 (Фаза 2): подменю верхнего уровня «Учитель», «Синхронизация MP3», «Вид» ---
+
+    def build_mp3_sync_submenu(self, menu):
+        """Добавляет подменю верхнего уровня «Синхронизация MP3» и возвращает его."""
+        win = self.win
+        sync_menu = menu.addMenu(
+            icon("music", "#f5eee6", 16),
+            win._safe_tr("menu_mp3_sync", "Синхронизация MP3", "MP3 sync"),
+        )
+        self._fill_mp3_actions(sync_menu)
+        return sync_menu
+
+    def build_teacher_submenu(self, menu):
+        """Добавляет подменю верхнего уровня «Учитель» (Feedback Mode + Wait Mode)."""
+        win = self.win
+        teacher = menu.addMenu(
+            icon("mic", "#fb7185" if getattr(win, "feedback_enabled", False) else "#f5eee6", 16),
+            win._safe_tr("menu_teacher", "Учитель", "Teacher"),
+        )
+        self._fill_feedback_actions(teacher)
+        return teacher
+
+    def build_view_submenu(self, menu, simple: bool = False):
+        """Добавляет подменю «Вид»: фокус, зум мини-карты, скроллбар, режим новичка.
+
+        simple=True (режим новичка) — только «Режим фокуса» и «Режим новичка»,
+        чтобы пользователь всегда мог выйти из режима новичка.
+        """
+        win = self.win
+        view = menu.addMenu(
+            icon("maximize", "#f5eee6", 16),
+            win._safe_tr("menu_view", "Вид", "View"),
+        )
+        a_focus = view.addAction(
+            icon("maximize", "#10b981" if win.focus_mode else "#f5eee6", 16),
+            win._safe_tr("focus_mode", "Режим фокуса (F11)", "Focus Mode (F11)"),
+        )
+        a_focus.setCheckable(True)
+        a_focus.setChecked(bool(win.focus_mode))
+        a_focus.triggered.connect(win._set_focus_mode)
+
+        if not simple:
+            zoom_menu = view.addMenu(
+                win._safe_tr("view_zoom_minimap", "Зум мини-карты", "Minimap zoom")
+            )
+            z_group = QActionGroup(zoom_menu)
+            z_group.setExclusive(True)
+            try:
+                current_level = int(win.minimap.zoom_level())
+            except Exception:
+                current_level = 1
+            for lvl in (1, 2, 4):
+                act = zoom_menu.addAction(f"{lvl}x")
+                act.setCheckable(True)
+                act.setChecked(current_level == lvl)
+                z_group.addAction(act)
+                act.triggered.connect(lambda _=False, l=lvl: win._on_zoom_bar_changed(int(l)))
+
+            a_scroll = view.addAction(
+                win._safe_tr("view_minimap_scroll", "Скроллбар мини-карты", "Minimap scrollbar")
+            )
+            a_scroll.setCheckable(True)
+            scroll = getattr(win, "minimap_scroll", None)
+            a_scroll.setChecked(bool(scroll is not None and not scroll.isHidden()))
+            a_scroll.triggered.connect(
+                lambda checked: win.minimap_scroll.setVisible(bool(checked))
+            )
+
+        view.addSeparator()
+        a_beg = view.addAction(
+            win._safe_tr("beginner_mode", "Режим новичка", "Beginner mode")
+        )
+        a_beg.setToolTip(
+            win._safe_tr(
+                "beginner_mode_hint",
+                "Скрыть всё лишнее: остаются таб, старт, петля, темп, MP3 и громкость",
+                "Hide everything extra: tab, play, loop, tempo, MP3 and volume stay",
+            )
+        )
+        a_beg.setCheckable(True)
+        a_beg.setChecked(bool(getattr(win, "beginner_mode", False)))
+        a_beg.triggered.connect(lambda checked: win._on_beginner_mode_toggled(bool(checked)))
+        return view
+
     # --- Подменю «MP3 / оригинал» (C1–C3.4) ---
 
     def build_mp3_submenu(self, menu):
-        """Добавляет в меню «Звук и метроном» подменю «MP3 / оригинал» и возвращает его."""
+        """Совместимость: подменю «MP3 / оригинал» (то же содержимое, что «Синхронизация MP3»)."""
         win = self.win
         L = win.lang
         mp3_menu = menu.addMenu(
             icon("music", "#f5eee6", 16),
             win._safe_tr("mp3_menu_title", "MP3 / оригинал", "MP3 / original"),
         )
+        self._fill_mp3_actions(mp3_menu)
+        return mp3_menu
+
+    def _fill_mp3_actions(self, mp3_menu) -> None:
+        """Пункты синхронизации MP3: привязать/отвязать, сдвиг ±10 мс, точки, сброс, авто-подгон."""
+        win = self.win
+        L = win.lang
         a_attach = mp3_menu.addAction(
             icon("upload", "#f5eee6", 16),
             win._safe_tr("mp3_menu_attach", "Привязать MP3…", "Attach MP3…"),
@@ -145,7 +242,30 @@ class MenuController:
         a_sync_edit.setCheckable(True)
         a_sync_edit.setChecked(bool(win.sync_edit_mode))
         a_sync_edit.triggered.connect(win._on_toggle_sync_edit_mode)
-        a_sync_reset = mp3_menu.addAction(
+        # v3.0.0 (Фаза 3): редактор точек — продвинутый режим (rubato), спрятан
+        # под «Дополнительно → Редактор точек»; основной режим — визуальный сдвиг MP3.
+        adv_menu = mp3_menu.addMenu(
+            win._safe_tr("sync_advanced_menu", "Дополнительно", "Advanced")
+        )
+        a_points = adv_menu.addAction(
+            icon(
+                "sliders",
+                "#10b981" if getattr(win, "sync_points_mode", False) else "#f5eee6",
+                16,
+            ),
+            win._safe_tr("sync_points_editor", "Редактор точек", "Points editor"),
+        )
+        a_points.setCheckable(True)
+        a_points.setChecked(bool(getattr(win, "sync_points_mode", False)))
+        a_points.setToolTip(
+            win._safe_tr(
+                "sync_advanced_points",
+                "Дополнительно → Редактор точек",
+                "Advanced → Points editor",
+            )
+        )
+        a_points.triggered.connect(win._on_sync_points_mode_toggled)
+        a_sync_reset = adv_menu.addAction(
             icon("rotate-ccw", "#f5eee6", 16),
             win._safe_tr(
                 "sync_menu_reset",
@@ -154,6 +274,78 @@ class MenuController:
             ),
         )
         a_sync_reset.triggered.connect(lambda _=False: win._on_reset_sync_points())
+
+        # v3.0.0: кнопки точной подстройки ±мс и «Авто-подгон» — в «Дополнительно»
+        # (в основном sync-режиме сдвиг делается drag/колесом по общей дорожке пиков)
+        adv_menu.addSeparator()
+        drag_tip = win._safe_tr(
+            "sync_drag_tip",
+            "Тащи MP3 мышью · колесо ±10 мс · Shift+колесо ±50 мс",
+            "Drag the MP3 · wheel ±10 ms · Shift+wheel ±50 ms",
+        )
+        wa_nudge = QWidgetAction(adv_menu)
+        n_row = QWidget()
+        nrl = QHBoxLayout(n_row)
+        nrl.setContentsMargins(12, 3, 12, 3)
+        nrl.setSpacing(4)
+        n_lbl = QLabel(
+            win._safe_tr("sync_nudge_row", "Точная подстройка, мс", "Fine tune, ms")
+        )
+        n_lbl.setProperty("class", "Muted")
+        nrl.addWidget(n_lbl)
+        for delta in (-50, -10, 10, 50):
+            b = QPushButton(f"+{delta}" if delta > 0 else f"−{abs(delta)}")
+            b.setObjectName("SyncCompactBtn")
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setFixedHeight(22)
+            b.setToolTip(drag_tip)
+            b.clicked.connect(lambda _=False, d=delta: win._on_sync_nudge_requested(int(d)))
+            nrl.addWidget(b)
+        nrl.addStretch(1)
+        wa_nudge.setDefaultWidget(n_row)
+        adv_menu.addAction(wa_nudge)
+        a_auto_adv = adv_menu.addAction(
+            icon("target", "#10b981", 16),
+            win._safe_tr("sync_auto_fit_btn", "Авто-подгон", "Auto-fit"),
+        )
+        a_auto_adv.setToolTip(
+            win._safe_tr(
+                "sync_auto_offset_hint",
+                "Найти сдвиг по пикам атак (±15 с)",
+                "Align by attack peaks (±15 s)",
+            )
+        )
+        a_auto_adv.triggered.connect(lambda _=False: win._on_auto_align_mp3())
+        wa_legend = QWidgetAction(adv_menu)
+        l_box = QWidget()
+        lbl_l = QHBoxLayout(l_box)
+        lbl_l.setContentsMargins(12, 2, 12, 4)
+        lbl_l.setSpacing(0)
+        lbl_legend = QLabel(
+            win._safe_tr(
+                "sync_legend_compact",
+                "Тащи MP3 мышью или крути колесо — пока пики не совпадут. "
+                "Сетка — такты табов. Совпало — пики на одной линии. "
+                "Рамка — видимое окно табов.",
+                "Drag the MP3 or use the wheel until the peaks match. "
+                "Grid — tab bars. Matched — peaks on one line. "
+                "Frame — visible tab viewport.",
+            )
+        )
+        lbl_legend.setProperty("class", "SyncLegend")
+        lbl_legend.setWordWrap(True)
+        lbl_legend.setMaximumWidth(360)
+        lbl_legend.setToolTip(
+            win._safe_tr(
+                "sync_advanced_hint",
+                "Дополнительно: ±50/±10 мс, редактор опорных точек (rubato), сброс точек",
+                "Advanced: ±50/±10 ms, sync points editor (rubato), reset points",
+            )
+        )
+        lbl_l.addWidget(lbl_legend)
+        wa_legend.setDefaultWidget(l_box)
+        adv_menu.addAction(wa_legend)
+        mp3_menu.addSeparator()
         # C3.3: авто-оценка начального сдвига mp3_offset_ms по пикам атак
         a_auto_offset = mp3_menu.addAction(
             icon("target", "#10b981", 16),
@@ -169,17 +361,22 @@ class MenuController:
             )
         )
         a_auto_offset.triggered.connect(lambda _=False: win._on_auto_align_mp3())
-        return mp3_menu
 
     # --- Подменю «Feedback Mode» (E2, v3.0.0) ---
 
     def build_feedback_submenu(self, menu):
-        """Подменю «Обратная связь»: вкл/выкл, режим анализа, допуск, задержка анализа."""
+        """Совместимость: подменю «Обратная связь» (то же содержимое, что «Учитель»)."""
         win = self.win
         fb_menu = menu.addMenu(
             icon("mic", "#fb7185" if getattr(win, "feedback_enabled", False) else "#f5eee6", 16),
             win._safe_tr("feedback_mode", "Режим обратной связи (Feedback)", "Feedback Mode"),
         )
+        self._fill_feedback_actions(fb_menu)
+        return fb_menu
+
+    def _fill_feedback_actions(self, fb_menu) -> None:
+        """Пункты «Учитель»: Feedback, режим анализа, допуск, задержка, Wait Mode, таймаут."""
+        win = self.win
         a_fb = fb_menu.addAction(
             win._safe_tr("feedback_mode", "Режим обратной связи (Feedback)", "Feedback Mode")
         )
@@ -260,4 +457,3 @@ class MenuController:
             act.setChecked(abs(float(getattr(win, "wait_timeout_sec", 5.0)) - sec) < 0.01)
             group4.addAction(act)
             act.triggered.connect(lambda _=False, v=sec: win._on_wait_timeout_selected(v))
-        return fb_menu

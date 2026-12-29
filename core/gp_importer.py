@@ -612,14 +612,21 @@ def _merge_voice_beats(voice_beats_list: list[list[RawBeat]]) -> list[RawBeat]:
     return merged
 
 
+# GPIF пишет короткие имена длительностей («16th», «32nd», «64th»). Раньше они
+# не находились в таблице и падали в PPQ (четверть) — ритм внутри такта ломался.
+# Ключи — в нижнем регистре (поиск нормализует регистр).
 _XML_NOTE_VALUE_TICKS = {
-    "Whole": PPQ * 4,
-    "Half": PPQ * 2,
-    "Quarter": PPQ,
-    "Eighth": PPQ // 2,
-    "Sixteenth": PPQ // 4,
-    "ThirtySecond": PPQ // 8,
-    "SixtyFourth": PPQ // 16,
+    "whole": PPQ * 4,
+    "half": PPQ * 2,
+    "quarter": PPQ,
+    "eighth": PPQ // 2,
+    "16th": PPQ // 4,
+    "32nd": PPQ // 8,
+    "64th": PPQ // 16,
+    # полные названия — на случай других генераторов GPIF
+    "sixteenth": PPQ // 4,
+    "thirtysecond": PPQ // 8,
+    "sixtyfourth": PPQ // 16,
 }
 
 
@@ -695,7 +702,10 @@ def _xml_rhythm_ticks(rhythm: ET.Element | None) -> int:
     if rhythm is None:
         return PPQ
     val_el = _xml_first(rhythm, "NoteValue")
-    ticks = _XML_NOTE_VALUE_TICKS.get((val_el.text or "").strip(), PPQ) if val_el is not None else PPQ
+    ticks = PPQ
+    if val_el is not None:
+        key = (val_el.text or "").strip().lower()
+        ticks = _XML_NOTE_VALUE_TICKS.get(key, PPQ)
 
     dots = _xml_first(rhythm, "AugmentationDot")
     if dots is not None:

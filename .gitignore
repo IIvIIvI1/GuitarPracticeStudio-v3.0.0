@@ -62,9 +62,15 @@ build/
 /check_*.py
 /test_wsola.py
 /test_render_drums.py
+# v3.0.0: локальные диагностические скрипты (не в публичный репозиторий)
+/_diag_*.py
 
 # Perf-лог замеров FPS/CPU (B5.2)
 storage/perf_log.jsonl
+
+# v3.0.0: диагностические журналы (вызовы ресемплера и счётчик эмитов сигналов)
+storage/resample_log.jsonl
+storage/signal_emits.jsonl
 
 # Пользовательские логи сессий (личные данные, не в публичный репозиторий)
 storage/sessions/*.json

@@ -157,6 +157,99 @@ class AppStorage:
         with open(self.settings_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
+    # --- v3.0.0 (Фаза 1): баланс «Синт ↔ Ориг» и мёртвые зоны mute ---
+
+    def load_mp3_balance(self) -> int:
+        """Положение слайдера «Синт ↔ Ориг» (0..100), по умолчанию 50.
+
+        Ключ mp3_balance аддитивный: schema_version и остальные ключи не меняются.
+        """
+        if not os.path.isfile(self.settings_path):
+            return 50
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return max(0, min(100, int(round(float(data.get("mp3_balance", 50))))))
+        except (OSError, ValueError, TypeError):
+            return 50
+
+    def save_mp3_balance(self, value: int) -> None:
+        """Сохраняет только ключ mp3_balance (0..100), не затирая остальные настройки."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        try:
+            data["mp3_balance"] = max(0, min(100, int(round(float(value)))))
+        except (TypeError, ValueError):
+            data["mp3_balance"] = 50
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    # --- v3.0.0 (Фаза 2): «режим новичка» (аддитивный ключ ui_beginner_mode) ---
+
+    def load_beginner_mode(self) -> bool:
+        """True, если включён «режим новичка» (по умолчанию ВЫКЛ)."""
+        if not os.path.isfile(self.settings_path):
+            return False
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return bool(data.get("ui_beginner_mode", False))
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def save_beginner_mode(self, enabled: bool) -> None:
+        """Сохраняет только ключ ui_beginner_mode, не затирая остальные настройки."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        data["ui_beginner_mode"] = bool(enabled)
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    # --- v3.0.0 (Фаза 3): обучение режима синхронизации (аддитивный ключ) ---
+
+    def load_sync_onboarding_done(self) -> bool:
+        """True, если пошаговое обучение sync-режима уже пройдено/пропущено."""
+        if not os.path.isfile(self.settings_path):
+            return False
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return bool(data.get("sync_onboarding_done", False))
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def save_sync_onboarding_done(self, done: bool) -> None:
+        """Сохраняет только ключ sync_onboarding_done, не затирая остальные настройки."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        data["sync_onboarding_done"] = bool(done)
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
     def load_count_in_settings(self) -> dict:
         """B5.4: настройки отсчёта (Count-in). Отсутствующие ключи → дефолты (1 такт, клики, 1-й круг)."""
         cfg = {

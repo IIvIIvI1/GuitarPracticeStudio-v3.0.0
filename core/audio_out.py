@@ -229,6 +229,10 @@ class AudioOut:
         if rest > 0:
             np.copyto(outdata[first:take], ring[0:rest])
         np.clip(outdata[:take], -1.0, 1.0, out=outdata[:take])
+        # v3.0.0 (Фаза 1): мёртвая зона «Ориг» — синтезатор молчит (чтение bool).
+        mp3_mixer = self._mp3_mixer
+        if mp3_mixer is not None and mp3_mixer.state.synth_muted:
+            outdata[:take].fill(0.0)
         self._ring_r = (self._ring_r + take) % cap
         self._ring_frames -= take
         self._stream_frames_out += take
@@ -404,7 +408,12 @@ class AudioOut:
                 take = min(frames - filled, rem)
                 s0 = self.play_cursor
                 s1 = s0 + take
-                self._mix_slice(outdata[filled : filled + take], s0, s1)
+                # v3.0.0 (Фаза 1): мёртвая зона слайдера «Ориг» — синтезатор молчит.
+                # Только чтение bool из MixerState, без аллокаций в аудио-колбэке.
+                if mp3_mixer is not None and mp3_mixer.state.synth_muted:
+                    outdata[filled : filled + take].fill(0.0)
+                else:
+                    self._mix_slice(outdata[filled : filled + take], s0, s1)
 
                 # C1: подмешиваем MP3 по аффинному снимку (3 арифметические операции
                 # на блок, без аллокаций и без SyncMap). КОНТРАКТ: буфер MP3 уже

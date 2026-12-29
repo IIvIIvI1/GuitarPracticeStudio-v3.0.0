@@ -136,12 +136,21 @@ class SyncPointsOverlay(QWidget):
         self._measure_numbers: list[int] = []
         self._sample_rate: int = 48000
         self._lang: str = "ru"
+        # v3.0.0 (баг-фикс синхронизации): сдвиг MP3 в сэмплах. Точки SyncMap
+        # хранятся в «предсдвиговой» системе координат MP3: эффективная позиция
+        # MP3 = mp3_sample + _mp3_offset_samples (как в Transport/ресемплере).
+        self._mp3_offset_samples: int = 0
 
         # Кэш геометрии (только чтение в paintEvent)
         self._visuals: list[PointVisual] = []
         self._mp3_xs: list[int] = []
         self._line_x0: int = int(PAD_X)
         self._line_x1: int = int(PAD_X) + 1
+
+        # v3.0.0 (Фаза 3): редактор точек — продвинутый режим. По умолчанию
+        # оверлей активен (совместимость тестов); MinimapWidget выключает его,
+        # когда включён основной режим «визуального сдвига MP3».
+        self._interactive: bool = True
 
         # Состояние взаимодействия
         self._hover_index: int = -1
@@ -171,6 +180,25 @@ class SyncPointsOverlay(QWidget):
         self._brush_core = QBrush(QColor("#f5eee6"))
 
     # --- Публичное API ---
+
+    def set_points_interactive(self, enabled: bool) -> None:
+        """v3.0.0 (Фаза 3): включает/выключает редактор точек.
+
+        Выключенный оверлей остаётся видимым (как дочерний виджет мини-карты),
+        но ничего не рисует и пропускает мышь насквозь — тогда в sync-режиме
+        работает основной «визуальный сдвиг MP3» (drag/колесо ряда MP3).
+        """
+        enabled = bool(enabled)
+        self._interactive = enabled
+        try:
+            self.setAttribute(Qt.WA_TransparentForMouseEvents, not enabled)
+        except Exception:
+            pass
+        self.setCursor(Qt.PointingHandCursor if enabled else Qt.ArrowCursor)
+        self.update()
+
+    def is_points_interactive(self) -> bool:
+        return bool(self._interactive)
 
     @property
     def sync_map(self) -> SyncMap:
@@ -205,6 +233,27 @@ class SyncPointsOverlay(QWidget):
             self._mp3_total = 0
         self._reset_interaction()
         self._rebuild_visuals()
+        self.update()
+
+    def set_mp3_offset_ms(self, offset_ms: int) -> None:
+        """v3.0.0 (баг-фикс синхронизации): сдвиг MP3 (±мс) для отображения/ввода.
+
+        Точки SyncMap хранятся в «предсдвиговой» системе координат MP3:
+        эффективная позиция MP3 = mp3_sample + mp3_offset_samples. Поэтому
+        MP3-якоря и подписи показывают (mp3_sample + сдвиг), а перетаскивание
+        и добавление точек сохраняют координату без сдвига.
+        """
+        try:
+            ms = int(offset_ms or 0)
+        except (TypeError, ValueError):
+            ms = 0
+        sr = max(1, int(self._sample_rate or 48000))
+        off = int(round(float(ms) * sr / 1000.0))
+        if off == self._mp3_offset_samples:
+            return
+        self._mp3_offset_samples = off
+        self._rebuild_visuals()
+        self._refresh_tooltip(self._hover_index)
         self.update()
 
     def set_view(self, view_start_sample: int, view_span_samples: int) -> None:
@@ -299,7 +348,9 @@ class SyncPointsOverlay(QWidget):
         bar = measure_number_at(self._measure_starts, self._measure_numbers, p.tab_sample)
         bar_txt = str(bar) if bar is not None else "—"
         tab_txt = format_mmss_d(p.tab_sample, self._sample_rate)
-        mp3_txt = format_mmss_d(p.mp3_sample, self._sample_rate)
+        mp3_txt = format_mmss_d(
+            p.mp3_sample + int(self._mp3_offset_samples), self._sample_rate
+        )
         tpl = tr(self._lang, "sync_point_tooltip")
         if not tpl or tpl == "sync_point_tooltip" or tpl.startswith("sync_point_tooltip"):
             tpl = "Такт {0} ({1}) ↔ MP3 {2}" if self._lang == "ru" else "Bar {0} ({1}) ↔ MP3 {2}"
@@ -322,15 +373,16 @@ class SyncPointsOverlay(QWidget):
         return start, self._view_span
 
     def _mp3_view_bounds(self) -> tuple:
-        """Окно MP3, соответствующее видимому окну Tab (через SyncMap)."""
+        """Окно MP3, соответствующее видимому окну Tab (через SyncMap + сдвиг MP3)."""
         if self._mp3_total <= 0 or self._tab_total <= 0 or self._view_span <= 0:
             return 0, 0
         if self._view_span >= self._tab_total:
             return 0, 0
         start_t = max(0, min(self._view_start, self._tab_total - self._view_span))
         end_t = min(self._tab_total, start_t + self._view_span)
-        m0 = int(round(self._sync_map.tab_to_mp3(start_t)))
-        m1 = int(round(self._sync_map.tab_to_mp3(end_t)))
+        off = int(self._mp3_offset_samples)
+        m0 = int(round(self._sync_map.tab_to_mp3(start_t))) + off
+        m1 = int(round(self._sync_map.tab_to_mp3(end_t))) + off
         m0 = max(0, min(m0, self._mp3_total - 1))
         m1 = max(m0 + 1, min(m1, self._mp3_total))
         if (m1 - m0) >= self._mp3_total:
@@ -380,13 +432,15 @@ class SyncPointsOverlay(QWidget):
             self._y_mp3 = max(LINE_MP3_Y, int(round(h * 0.75)))
         tab_start, tab_span = self._view_bounds(self._tab_total)
         mp3_start, mp3_span = self._mp3_view_bounds()
+        mp3_off = int(self._mp3_offset_samples)
         visuals: list[PointVisual] = []
         mp3_xs: list[int] = []
         for i, p in enumerate(self._sync_map.points):
             x = self._sample_to_x(p.tab_sample, self._tab_total, inner_w, tab_start, tab_span)
-            mx = self._sample_to_x(p.mp3_sample, self._mp3_total, inner_w, mp3_start, mp3_span)
+            disp_mp3 = int(p.mp3_sample) + mp3_off
+            mx = self._sample_to_x(disp_mp3, self._mp3_total, inner_w, mp3_start, mp3_span)
             tab_visible = tab_span == 0 or (tab_start <= p.tab_sample < tab_start + tab_span)
-            mp3_visible = mp3_span == 0 or (mp3_start <= p.mp3_sample < mp3_start + mp3_span)
+            mp3_visible = mp3_span == 0 or (mp3_start <= disp_mp3 < mp3_start + mp3_span)
             rect = QRect(
                 x - POINT_RADIUS,
                 self._y_tab - POINT_RADIUS,
@@ -469,7 +523,9 @@ class SyncPointsOverlay(QWidget):
         tab = self._x_to_sample(int(x), self._tab_total, inner_w, tab_start, tab_span)
         mp3 = int(self._sync_map.tab_to_mp3(tab))  # пустая карта -> identity
         if self._mp3_total > 0:
-            mp3 = max(0, min(mp3, self._mp3_total - 1))
+            # сохранённая координата MP3 = отображаемая − сдвиг MP3
+            mp3_max = max(0, self._mp3_total - 1 - int(self._mp3_offset_samples))
+            mp3 = max(0, min(mp3, mp3_max))
         if not self._sync_map.add_point(tab, mp3):
             return False
         self._rebuild_visuals()
@@ -508,9 +564,14 @@ class SyncPointsOverlay(QWidget):
             return False
         inner_w = self._inner_w()
         mp3_start, mp3_span = self._mp3_view_bounds()
-        mp3 = self._x_to_sample(int(new_x), self._mp3_total, inner_w, mp3_start, mp3_span)
+        disp = self._x_to_sample(int(new_x), self._mp3_total, inner_w, mp3_start, mp3_span)
+        mp3 = int(disp) - int(self._mp3_offset_samples)
         lo = points[index - 1].mp3_sample + 1 if index > 0 else 0
-        hi = points[index + 1].mp3_sample - 1 if index + 1 < n else self._mp3_total - 1
+        hi = (
+            points[index + 1].mp3_sample - 1
+            if index + 1 < n
+            else max(0, self._mp3_total - 1 - int(self._mp3_offset_samples))
+        )
         if hi < lo:
             return False
         mp3 = max(lo, min(hi, mp3))
@@ -546,6 +607,9 @@ class SyncPointsOverlay(QWidget):
         return QPoint(int(round(float(pos.x()))), int(round(float(pos.y()))))
 
     def mousePressEvent(self, event):
+        if not self._interactive:
+            event.ignore()
+            return
         if self._tab_total <= 0:
             return
         pt = self._point(event)
@@ -579,6 +643,8 @@ class SyncPointsOverlay(QWidget):
             self.update()
 
     def mouseMoveEvent(self, event):
+        if not self._interactive:
+            return
         if self._dragging and self._drag_index >= 0 and (event.buttons() & Qt.LeftButton):
             x = self._point(event).x()
             if self._drag_anchor == ANCHOR_MP3:
@@ -603,6 +669,8 @@ class SyncPointsOverlay(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if not self._interactive:
+            return
         if event.button() != Qt.LeftButton:
             return
         if self._drag_index < 0:
@@ -624,6 +692,8 @@ class SyncPointsOverlay(QWidget):
             pass
 
     def mouseDoubleClickEvent(self, event):
+        if not self._interactive:
+            return
         if event.button() != Qt.LeftButton:
             return
         self._clear_all()
@@ -636,6 +706,10 @@ class SyncPointsOverlay(QWidget):
 
     def paintEvent(self, event):
         p = QPainter(self)
+        if not self._interactive:
+            # v3.0.0 (Фаза 3): редактор точек выключен — оверлей прозрачный
+            p.end()
+            return
         p.setRenderHint(QPainter.Antialiasing, True)
 
         # Две линии времени: Tab (сверху) и MP3 (снизу); C3.1 — y из кэша (масштаб по высоте)

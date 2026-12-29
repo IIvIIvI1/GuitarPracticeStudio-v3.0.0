@@ -25,6 +25,14 @@ class SyncController:
                 win.transport.set_sync_map(sync_map)
             except Exception:
                 pass
+        # v3.0.0: карта изменилась — ресемплер пошёл в фон, показываем
+        # индикатор «пересчёт звука…» и обновляем виртуальные пики
+        sync_peaks = getattr(win, "_sync_peaks_to_minimap", None)
+        if callable(sync_peaks):
+            try:
+                sync_peaks()
+            except Exception:
+                pass
         win._update_mix_summary()
 
     def toggle_edit_mode(self, checked: bool) -> None:
@@ -50,6 +58,11 @@ class SyncController:
         win.sync_edit_mode = enabled
         self.sync_panel_checkbox(enabled)
         win.minimap.set_sync_editing_enabled(enabled)
+        # v3.0.0 (Фаза 3): основной sync-режим — визуальный сдвиг MP3; редактор
+        # опорных точек прячется под «Дополнительно → Редактор точек».
+        points_setter = getattr(win.minimap, "set_points_editing_enabled", None)
+        if callable(points_setter):
+            points_setter(bool(getattr(win, "sync_points_mode", False)))
         if enabled:
             sync_overlay = getattr(win, "_sync_sync_overlay_from_transport", None)
             if callable(sync_overlay):
@@ -60,7 +73,35 @@ class SyncController:
             sync_peaks = getattr(win, "_sync_peaks_to_minimap", None)
             if callable(sync_peaks):
                 sync_peaks()
+            onboarding = getattr(win, "_sync_onboarding_start", None)
+            if callable(onboarding):
+                onboarding()
+        else:
+            cancel = getattr(win, "_sync_cancel_preview", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception:
+                    pass
+        panel_state = getattr(win, "_sync_shift_panel_state", None)
+        if callable(panel_state):
+            try:
+                panel_state()
+            except Exception:
+                pass
         win._sync_minimap_zoom_controls()
+        win._update_mix_summary()
+
+    def set_points_mode(self, enabled: bool) -> None:
+        """v3.0.0 (Фаза 3): «Дополнительно → Редактор точек» (продвинутый режим)."""
+        win = self.win
+        enabled = bool(enabled)
+        if enabled and not getattr(win, "sync_edit_mode", False):
+            self.set_edit_mode(True)
+        win.sync_points_mode = enabled
+        setter = getattr(win.minimap, "set_points_editing_enabled", None)
+        if callable(setter):
+            setter(enabled)
         win._update_mix_summary()
 
     def sync_panel_checkbox(self, checked: bool) -> None:

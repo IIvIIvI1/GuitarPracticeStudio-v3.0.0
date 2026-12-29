@@ -29,6 +29,7 @@ resample_linear из core/time_stretch.py.
 
 from __future__ import annotations
 
+import math
 from typing import Callable, Optional
 
 import numpy as np
@@ -57,21 +58,52 @@ def _write_segment(
     m1: int,
     is_cancelled: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    """Пишет out[t0:t1] = ресемпл src[m0:m1]. False — операция отменена."""
+    """Пишет out[t0:t1] по линейному отображению t -> m (m0 -> m1).
+
+    Часть сегмента, выходящая за пределы исходного буфера (m < 0 или
+    m >= len(src)), заполняется тишиной — без сжатия остатка (v3.0.0:
+    баг-фикс синхронизации, раньше такой сегмент растягивался/сжимался).
+    False — операция отменена.
+    """
     if t1 <= t0:
         return True
     src_len = int(src.shape[0])
-    a = max(0, min(int(m0), src_len))
-    b = max(0, min(int(m1), src_len))
-    if b <= a:
+    span_t = float(t1 - t0)
+    slope = (float(m1) - float(m0)) / span_t
+    if slope <= 0.0:
         out[t0:t1] = 0.0
+        return True
+
+    # Границы поддиапазона табулатуры, где отображение попадает в [0, src_len).
+    t_a = t0
+    if m0 < 0:
+        t_a = t0 + int(math.ceil((0.0 - float(m0)) / slope))
+    m_at_end = float(m0) + span_t * slope
+    t_b = t1
+    if m_at_end > float(src_len):
+        t_b = t0 + int(math.floor((float(src_len) - float(m0)) / slope))
+    t_a = max(t0, min(t1, t_a))
+    t_b = max(t0, min(t1, t_b))
+    if t_a > t0:
+        out[t0:t_a] = 0.0
+    if t_b < t1:
+        out[t_b:t1] = 0.0
+    if t_b <= t_a:
+        return True
+
+    a = int(round(float(m0) + float(t_a - t0) * slope))
+    b = int(round(float(m0) + float(t_b - t0) * slope))
+    a = max(0, min(a, src_len))
+    b = max(a, min(b, src_len))
+    if b <= a:
+        out[t_a:t_b] = 0.0
         return True
     if callable(is_cancelled) and is_cancelled():
         return False
-    seg = _linear_resample(src[a:b], t1 - t0, is_cancelled=is_cancelled)
-    if int(seg.shape[0]) != (t1 - t0):
+    seg = _linear_resample(src[a:b], t_b - t_a, is_cancelled=is_cancelled)
+    if int(seg.shape[0]) != (t_b - t_a):
         return False  # отмена внутри resample_linear
-    out[t0:t1] = seg
+    out[t_a:t_b] = seg
     return True
 
 
@@ -82,15 +114,19 @@ def resample_mp3_by_sync_map(
     sample_rate: int = 48000,
     is_cancelled: Optional[Callable[[], bool]] = None,
     tab_offset: int = 0,
+    mp3_offset: int = 0,
 ) -> np.ndarray:
     """Выравнивает MP3-буфер по карте синхронизации к длине target_len.
 
     sample_rate оставлен в сигнатуре для совместимости контракта (линейный
     ресемплинг от частоты не зависит — буфер уже приведён к 48 кГц в Mp3Loader).
     tab_offset сдвигает систему координат карты: точка (tab, mp3) трактуется
-    как (tab - tab_offset, mp3); отрицательные значения отбрасываются. Через
-    tab_offset = mp3_offset_samples в выровненный буфер «запекается» сдвиг
-    привязки MP3, поэтому аффинный снимок остаётся (slope = 1.0, intercept = 0).
+    как (tab - tab_offset, mp3); отрицательные значения отбрасываются.
+    mp3_offset (v3.0.0, баг-фикс синхронизации) сдвигает позицию В MP3:
+    aligned[t] = raw[tab_to_mp3(t + tab_offset) + mp3_offset]. Часть, где
+    позиция MP3 выходит за границы исходного буфера, заполняется тишиной.
+    Точки SyncMap остаются абсолютными координатами MP3 — сдвиг привязки
+    больше не «двойной» (раньше tab_offset применялся к координате табулатуры).
     """
     del sample_rate  # контрактный параметр, в вычислениях не участвует
     if mp3_buf is None:
@@ -131,6 +167,13 @@ def resample_mp3_by_sync_map(
             if m <= pm:
                 m = pm + 1  # страховка монотонности
         points.append((t, m))
+
+    # v3.0.0 (баг-фикс синхронизации): сдвиг MP3 прибавляется к позиции в MP3,
+    # а не к координате табулатуры. m может стать отрицательным — это «до начала
+    # MP3», такие участки _write_segment заполняет тишиной.
+    mp3_off = int(mp3_offset or 0)
+    if mp3_off:
+        points = [(t, m + mp3_off) for (t, m) in points]
 
     # 2) Меньше двух точек — карта вырождена, просто подгоняем длину.
     if len(points) < 2:

@@ -36,6 +36,15 @@ from ui.icons import icon
 MP3_FILTER = "Аудио (*.mp3 *.wav *.flac *.ogg);;All files (*.*)"
 DEFAULT_GAIN = 0.85
 
+# v3.0.0 (Фаза 1): мёртвые зоны слайдера баланса — крайние положения выключают
+# второй источник (< 8 — только синт, > 92 — только MP3; зона ~8% с каждой стороны).
+MUTE_ZONE_LOW = 8
+MUTE_ZONE_HIGH = 92
+SLIDER_MUTE_QSS = (
+    "QSlider::sub-page:horizontal { background-color: #fbbf24; }"
+    "QSlider::handle:horizontal { background-color: #fbbf24; border: 1px solid #fbbf24; }"
+)
+
 # C3.4.1: компактная вёрстка карточки MP3 (общий QSS даёт кнопкам 34 px)
 COMPACT_BTN_QSS = "QPushButton { padding: 1px 6px; min-height: 0px; }"
 ICON_BTN_QSS = "QPushButton { padding: 0px; min-height: 0px; }"
@@ -72,6 +81,10 @@ class Mp3ControlsWidget(QWidget):
     mp3_load_requested = Signal(str)
     mp3_remove_requested = Signal()
     balance_changed = Signal(float, float)
+    # v3.0.0 (Фаза 1): mute по мёртвым зонам слайдера (mp3_muted, synth_muted)
+    mute_changed = Signal(bool, bool)
+    # v3.0.0 (Фаза 1): положение слайдера 0..100 для сохранения в settings.json
+    balance_value_changed = Signal(int)
     # C3.4: прямые действия синхронизации (без закапывания в подменю)
     sync_toggle_requested = Signal(bool)
     sync_auto_align_requested = Signal()
@@ -84,6 +97,9 @@ class Mp3ControlsWidget(QWidget):
         self._status_key = "mp3_no_mp3"
         self._status_extra = ""
         self._error = False
+        # v3.0.0 (Фаза 1): текущее mute-состояние мёртвых зон (эмит только при смене)
+        self._mp3_muted = False
+        self._synth_muted = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -181,6 +197,7 @@ class Mp3ControlsWidget(QWidget):
         self.set_language("ru")
         self.set_no_mp3()
         self.set_sync_available(False)
+        self._apply_balance_visuals()
 
     # --- Локализация ---
 
@@ -195,13 +212,10 @@ class Mp3ControlsWidget(QWidget):
         self.btn_load.setText(self._tr("mp3_load_btn", "Загрузить MP3…", "Load MP3…"))
         self.btn_remove.setToolTip(self._tr("mp3_remove_btn", "Убрать MP3", "Remove MP3"))
         # C3.4.1: короткие подписи баланса («Синт» / «Ориг»), полные — в tooltip
-        self.lbl_synth.setText(self._tr("mp3_synth_short", "Синт", "Synth"))
-        self.lbl_mp3.setText(self._tr("mp3_orig_short", "Ориг", "Orig"))
         self.lbl_synth.setToolTip(self._tr("mp3_balance_synth", "Синтезатор", "Synth"))
         self.lbl_mp3.setToolTip(self._tr("mp3_balance_mp3", "Оригинал", "Original"))
-        self.balance_slider.setToolTip(
-            self._tr("mp3_menu_title", "MP3 / оригинал", "MP3 / original")
-        )
+        # v3.0.0 (Фаза 1): подписи и подсказка слайдера с учётом мёртвых зон
+        self._apply_balance_visuals()
         # C3.4.1: «Синхр.» + иконные кнопки с подробными tooltip
         self.chk_sync.setText(self._tr("mp3_sync_short", "Синхр.", "Sync"))
         self.chk_sync.setToolTip(
@@ -235,6 +249,18 @@ class Mp3ControlsWidget(QWidget):
         )
         self.btn_check_junction.setText("")
         self.btn_check_junction.setToolTip(f"{check_name}: {check_hint}")
+        # v3.0.0 (Фаза 2): подписи к иконкам видны в статус-баре при наведении
+        self.btn_auto_align.setStatusTip(f"{auto_name}: {auto_hint}")
+        self.btn_reset_sync.setStatusTip(f"{reset_name}: {reset_hint}")
+        self.btn_check_junction.setStatusTip(f"{check_name}: {check_hint}")
+        self.btn_remove.setStatusTip(self._tr("mp3_remove_btn", "Убрать MP3", "Remove MP3"))
+        self.chk_sync.setStatusTip(
+            self._tr(
+                "sync_menu_toggle",
+                "Редактировать точки синхронизации",
+                "Edit sync points",
+            )
+        )
         self._refresh_status()
 
     # --- C3.4: прямые кнопки синхронизации MP3 ---
@@ -320,18 +346,71 @@ class Mp3ControlsWidget(QWidget):
         t = self.balance_slider.value() / 100.0
         return DEFAULT_GAIN * (1.0 - t * 0.5), DEFAULT_GAIN * (0.5 + t * 0.5)
 
+    def mute_state(self) -> tuple[bool, bool]:
+        """v3.0.0 (Фаза 1): (mp3_muted, synth_muted) по мёртвым зонам слайдера."""
+        value = int(self.balance_slider.value())
+        return value < MUTE_ZONE_LOW, value > MUTE_ZONE_HIGH
+
+    def _balance_tooltip(self, mp3_muted: bool, synth_muted: bool) -> str:
+        """Подсказка слайдера: что реально слышно в текущем положении."""
+        title = self._tr("mp3_menu_title", "MP3 / оригинал", "MP3 / original")
+        if mp3_muted:
+            hint = self._tr(
+                "mp3_balance_mp3_off_hint",
+                "Слышен только синтезатор (MP3 выключен)",
+                "Synth only (MP3 muted)",
+            )
+        elif synth_muted:
+            hint = self._tr(
+                "mp3_balance_synth_off_hint",
+                "Слышен только MP3 (синтезатор выключен)",
+                "MP3 only (synth muted)",
+            )
+        else:
+            hint = self._tr(
+                "mp3_balance_zone_hint",
+                "Края слайдера выключают второй источник",
+                "Slider edges mute the other source",
+            )
+        return f"{title} · {hint}"
+
+    def _apply_balance_visuals(self) -> None:
+        """v3.0.0 (Фаза 1): визуальная обратная связь мёртвых зон слайдера."""
+        mp3_muted, synth_muted = self.mute_state()
+        synth_txt = self._tr("mp3_synth_short", "Синт", "Synth")
+        mp3_txt = self._tr("mp3_orig_short", "Ориг", "Orig")
+        if mp3_muted:
+            synth_txt = self._tr("mp3_synth_mp3_off", "Синт (MP3 off)", "Synth (MP3 off)")
+        if synth_muted:
+            mp3_txt = self._tr("mp3_orig_synth_off", "Ориг (Синт off)", "Orig (Synth off)")
+        self.lbl_synth.setText(synth_txt)
+        self.lbl_mp3.setText(mp3_txt)
+        self.lbl_synth.setStyleSheet("color: #10b981; font-weight: 600;" if mp3_muted else "")
+        self.lbl_mp3.setStyleSheet("color: #10b981; font-weight: 600;" if synth_muted else "")
+        self.balance_slider.setStyleSheet(SLIDER_MUTE_QSS if (mp3_muted or synth_muted) else "")
+        self.balance_slider.setToolTip(self._balance_tooltip(mp3_muted, synth_muted))
+
     def set_balance_value(self, value: int) -> None:
-        """Программная установка слайдера без эмита balance_changed."""
+        """Программная установка слайдера без эмита balance_changed (восстановление)."""
         self.balance_slider.blockSignals(True)
         try:
             self.balance_slider.setValue(int(max(0, min(100, int(value)))))
         except (TypeError, ValueError):
             pass
         self.balance_slider.blockSignals(False)
+        self._mp3_muted, self._synth_muted = self.mute_state()
+        self._apply_balance_visuals()
 
     def _on_slider_changed(self, _value: int) -> None:
         synth_gain, mp3_gain = self.balance()
         self.balance_changed.emit(float(synth_gain), float(mp3_gain))
+        self._apply_balance_visuals()
+        mp3_muted, synth_muted = self.mute_state()
+        if (mp3_muted, synth_muted) != (self._mp3_muted, self._synth_muted):
+            self._mp3_muted = mp3_muted
+            self._synth_muted = synth_muted
+            self.mute_changed.emit(bool(mp3_muted), bool(synth_muted))
+        self.balance_value_changed.emit(int(self.balance_slider.value()))
 
     # --- Выбор файла ---
 

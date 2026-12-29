@@ -43,6 +43,10 @@ CHUNK_FRAMES = 1048576   # ~21.8 с при 48 кГц: временный буф�
 CHORD_STEP_WEIGHT = 0.25
 MAX_ATTACK_WEIGHT = 2.0
 
+# v3.0.0 (Фаза 3): быстрая проверка совпадения пиков для визуального сдвига MP3
+MATCH_TOLERANCE_MS = 10.0   # допуск «пики совпали» (±10 мс)
+MATCH_MAX_PEAKS = 1500      # больше пиков Tab не проверяем (бюджет кадра drag)
+
 
 @dataclass(frozen=True, slots=True)
 class PeakEnvelope:
@@ -299,6 +303,261 @@ def tab_onsets_from_segments(
     )
 
 
+# --- v3.0.0 (Фазы A/C): плотная амплитудная огибающая и ВЧ-атаки ---
+#
+# v3.0.0 (баг-фикс «нет янтарных пиков»): compute_peak_envelope оставляет только
+# локальные максимумы выше порога max(2·медиана, 0.25·p95). На плотном/громком
+# миксе порог оказывается выше самого пика → огибающая ПУСТАЯ (0 пиков), и дорожка
+# MP3 на мини-карте не рисуется вообще. Для показа нужна плотная огибающая
+# (амплитуда по каждому hop-бину) — она не бывает пустой, если звук не тишина.
+
+AMP_MIN_STRENGTH = 0.004   # порог отбрасывания «тишины» в плотной огибающей
+HF_HIGH_STRINGS = (1, 2, 3)  # 1–3 струна = высокие ноты (опорные атаки)
+HF_MIN_MIDI = 60             # MIDI >= 60 (C4 и выше) = высокие ноты
+
+
+def _as_audio(pcm):
+    """Проверка и приведение входа к массиву (как в compute_peak_envelope)."""
+    if pcm is None:
+        return None
+    try:
+        arr = np.asarray(pcm)
+    except Exception:
+        return None
+    if arr.ndim not in (1, 2) or arr.shape[0] <= 0:
+        return None
+    if arr.ndim == 2 and arr.shape[1] <= 0:
+        return None
+    if not np.issubdtype(arr.dtype, np.number):
+        return None
+    return arr
+
+
+def _hop_values_amp(arr, hop: int, is_cancelled):
+    """Максимум |x| по hop-блокам, чанками (без копии всего буфера).
+
+    Возвращает (values, frames); values = None при отмене.
+    """
+    frames = int(arr.shape[0])
+    num_bins = int((frames + hop - 1) // hop)
+    values = np.zeros(max(0, num_bins), dtype=np.float32)
+    if num_bins <= 0:
+        return values, frames
+    chunk_bins = max(1, int(CHUNK_FRAMES) // hop)
+    for b0 in range(0, num_bins, chunk_bins):
+        if _is_cancelled(is_cancelled):
+            return None, frames
+        b1 = min(num_bins, b0 + chunk_bins)
+        part = arr[b0 * hop : min(frames, b1 * hop)]
+        if part.dtype != np.float32:
+            part = np.asarray(part, dtype=np.float32)
+        values[b0:b1] = _block_peak_max(part, b1 - b0, hop)
+    return values, frames
+
+
+def _hop_values_hf(arr, hop: int, is_cancelled):
+    """Максимум |y| по hop-блокам для ВЧ-сигнала y[n] = x[n] - x[n-1].
+
+    Простая разность усиливает атаки медиатора, высокие ноты и хэты/тарелки,
+    давит бас и бочку. Чанками, с переносом последнего сэмпла предыдущего
+    чанка (шва на границе нет).
+    """
+    frames = int(arr.shape[0])
+    num_bins = int((frames + hop - 1) // hop)
+    values = np.zeros(max(0, num_bins), dtype=np.float32)
+    if num_bins <= 0:
+        return values, frames
+    channels = 1 if arr.ndim == 1 else int(arr.shape[1])
+    chunk_bins = max(1, int(CHUNK_FRAMES) // hop)
+    prev = np.zeros(channels, dtype=np.float32)
+    for b0 in range(0, num_bins, chunk_bins):
+        if _is_cancelled(is_cancelled):
+            return None, frames
+        b1 = min(num_bins, b0 + chunk_bins)
+        f0 = b0 * hop
+        f1 = min(frames, b1 * hop)
+        part = arr[f0:f1]
+        if part.dtype != np.float32:
+            part = np.asarray(part, dtype=np.float32)
+        if part.ndim == 1:
+            part = part.reshape(-1, 1)
+        diff = np.empty(part.shape, dtype=np.float32)
+        if part.shape[0] > 0:
+            diff[1:] = part[1:] - part[:-1]
+            diff[0] = part[0] - prev
+            prev = np.array(part[-1], dtype=np.float32, copy=True)
+        values[b0:b1] = _block_peak_max(diff, b1 - b0, hop)
+    return values, frames
+
+
+def _dense_envelope(values, hop: int, sr: int, frames: int, window: int) -> PeakEnvelope:
+    """Плотная огибающая: сглаживание максимумом + нормировка сил к [0..1]."""
+    if values is None or int(values.size) == 0:
+        return empty_envelope(hop, sr, frames)
+    num_bins = int(values.size)
+    peak_max = float(np.max(values))
+    if peak_max <= 1e-6:
+        return empty_envelope(hop, sr, frames)
+    window_bins = max(1, int(round(float(window) / float(hop))))
+    if window_bins > 1 and num_bins >= window_bins:
+        pad_l = (window_bins - 1) // 2
+        pad_r = window_bins - 1 - pad_l
+        padded = np.pad(values, (pad_l, pad_r), mode="constant")
+        smoothed = padded[:num_bins].copy()
+        for k in range(1, window_bins):
+            np.maximum(smoothed, padded[k : k + num_bins], out=smoothed)
+        values = smoothed
+        peak_max = float(np.max(values))
+        if peak_max <= 1e-6:
+            return empty_envelope(hop, sr, frames)
+    strengths = np.clip(values / peak_max, 0.0, 1.0).astype(np.float32)
+    idx = np.nonzero(strengths >= AMP_MIN_STRENGTH)[0]
+    if idx.size == 0:
+        return empty_envelope(hop, sr, frames)
+    peaks = (idx.astype(np.int64) * int(hop)).astype(np.int32)
+    return PeakEnvelope(
+        peaks=peaks,
+        strengths=strengths[idx],
+        hop=hop,
+        sample_rate=sr,
+        duration_samples=frames,
+    )
+
+
+def compute_amp_envelope(
+    pcm,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    hop: int = DEFAULT_HOP,
+    window: int = DEFAULT_WINDOW,
+    is_cancelled: Optional[Callable[[], bool]] = None,
+) -> PeakEnvelope:
+    """v3.0.0 (Фаза A): плотная амплитудная огибающая для показа на мини-карте.
+
+    В отличие от compute_peak_envelope не отбрасывает бины по порогу: каждый
+    hop-бин (10 мс) получает силу = нормированная амплитуда (0..1). Пустой
+    результат — только для тишины/отмены, поэтому дорожка MP3 на мини-карте
+    не бывает «пустой без объяснения».
+    """
+    sr = max(1, int(sample_rate or DEFAULT_SAMPLE_RATE))
+    hop = max(1, int(hop or DEFAULT_HOP))
+    window = max(1, int(window or DEFAULT_WINDOW))
+    arr = _as_audio(pcm)
+    if arr is None:
+        return empty_envelope(hop, sr, 0)
+    values, frames = _hop_values_amp(arr, hop, is_cancelled)
+    return _dense_envelope(values, hop, sr, frames, window)
+
+
+def compute_hf_envelope(
+    pcm,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    hop: int = DEFAULT_HOP,
+    window: int = DEFAULT_WINDOW,
+    is_cancelled: Optional[Callable[[], bool]] = None,
+) -> PeakEnvelope:
+    """v3.0.0 (Фаза C): ВЧ-огибающая (опорные атаки) для мини-карты.
+
+    ВЧ-сигнал = первая разность x[n] - x[n-1] (высокие ноты 1–3 струны, щипок
+    медиатора, хэты/тарелки). Дальше — та же плотная амплитудная огибающая:
+    яркие высокие столбики = атаки, по которым удобно ровнять MP3 с табами.
+    """
+    sr = max(1, int(sample_rate or DEFAULT_SAMPLE_RATE))
+    hop = max(1, int(hop or DEFAULT_HOP))
+    window = max(1, int(window or DEFAULT_WINDOW))
+    arr = _as_audio(pcm)
+    if arr is None:
+        return empty_envelope(hop, sr, 0)
+    values, frames = _hop_values_hf(arr, hop, is_cancelled)
+    return _dense_envelope(values, hop, sr, frames, window)
+
+
+def _pos_is_high(item) -> bool:
+    """Высокая нота (струна 1–3 или MIDI/fret >= 60) — опорная ВЧ-атака."""
+    if isinstance(item, dict):
+        try:
+            string = int(item.get("string", 0) or 0)
+        except (TypeError, ValueError):
+            string = 0
+        try:
+            fret = int(item.get("fret", 0) or 0)
+        except (TypeError, ValueError):
+            fret = 0
+        return (string in HF_HIGH_STRINGS) or (fret >= HF_MIN_MIDI)
+    try:
+        string = int(item[0])
+        fret = int(item[1])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return False
+    return (string in HF_HIGH_STRINGS) or (fret >= HF_MIN_MIDI)
+
+
+def tab_hf_onsets_from_segments(
+    segments,
+    sample_starts,
+    total_samples: int,
+    hop: int = DEFAULT_HOP,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    is_cancelled: Optional[Callable[[], bool]] = None,
+) -> PeakEnvelope:
+    """v3.0.0 (Фаза C): атаки ВЫСОКИХ нот табулатуры (опорные пики).
+
+    Берутся только сегменты, где есть нота на 1–3 струне или с MIDI/ладовым
+    номером >= 60. Вес аккорда из высоких нот: min(2.0, 1.0 + 0.25·(n − 1)),
+    силы нормируются к [0..1]. Низкие ноты в эту огибающую не попадают.
+    """
+    hop = max(1, int(hop or DEFAULT_HOP))
+    sr = max(1, int(sample_rate or DEFAULT_SAMPLE_RATE))
+    total = max(0, int(total_samples or 0))
+    if not segments or not sample_starts or total <= 0:
+        return empty_envelope(hop, sr, total)
+
+    attacks: dict[int, float] = {}
+    n = min(len(segments), len(sample_starts))
+    for i in range(n):
+        if _is_cancelled(is_cancelled):
+            return empty_envelope(hop, sr, total)
+        seg = segments[i]
+        if not isinstance(seg, dict):
+            continue
+        pos = seg.get("pos") or []
+        if not pos:
+            continue
+        high = 0
+        for item in pos:
+            if _pos_is_high(item):
+                high += 1
+        if high <= 0:
+            continue
+        try:
+            start = int(sample_starts[i])
+        except (TypeError, ValueError):
+            continue
+        if start < 0:
+            start = 0
+        if start >= total:
+            start = total - 1
+        weight = min(MAX_ATTACK_WEIGHT, 1.0 + CHORD_STEP_WEIGHT * float(high - 1))
+        prev = attacks.get(start, 0.0)
+        if weight > prev:
+            attacks[start] = weight
+
+    if not attacks:
+        return empty_envelope(hop, sr, total)
+
+    samples = sorted(attacks.keys())
+    raw = np.array([attacks[s] for s in samples], dtype=np.float32)
+    max_w = float(np.max(raw)) if raw.size else 0.0
+    if max_w <= 0.0:
+        return empty_envelope(hop, sr, total)
+    return PeakEnvelope(
+        peaks=np.array(samples, dtype=np.int32),
+        strengths=(raw / max_w).astype(np.float32),
+        hop=hop,
+        sample_rate=sr,
+        duration_samples=total,
+    )
+
+
 # --- Оценка начального сдвига mp3_offset_ms ---
 
 
@@ -501,6 +760,54 @@ def estimate_initial_mp3_offset(
         if best_ms_corr >= 0.0:
             result = int(best_ms)
     return max(-max_ms, min(max_ms, result))
+
+
+def match_fraction(
+    tab_env: Optional[PeakEnvelope],
+    mp3_env: Optional[PeakEnvelope],
+    offset_ms: int,
+    tolerance_ms: float = MATCH_TOLERANCE_MS,
+    max_peaks: int = MATCH_MAX_PEAKS,
+) -> float:
+    """v3.0.0 (Фаза 3): доля пиков Tab, совпавших с пиками MP3 при сдвиге (0..1).
+
+    Быстрая (O(N log M)) проверка «совпадают ли пики» для интерактивного
+    перетаскивания ряда MP3: полные корреляции на каждый пиксель drag слишком
+    дорогие. Знак сдвига — как в Transport/мини-карте: пик MP3 на сэмпле p
+    звучит в момент табулатуры t = p - offset_samples, поэтому для пика Tab
+    в T ищем ближайший пик MP3 около T + offset_samples (пустая карта
+    синхронизации). Совпадение — если |Δ| <= tolerance_ms (по умолчанию 10 мс).
+    """
+    if tab_env is None or mp3_env is None or tab_env.is_empty or mp3_env.is_empty:
+        return 0.0
+    try:
+        sr = max(1, int(getattr(mp3_env, "sample_rate", DEFAULT_SAMPLE_RATE) or DEFAULT_SAMPLE_RATE))
+    except (TypeError, ValueError):
+        sr = DEFAULT_SAMPLE_RATE
+    try:
+        tol_ms = abs(float(tolerance_ms))
+    except (TypeError, ValueError):
+        tol_ms = MATCH_TOLERANCE_MS
+    tol_samples = max(1.0, tol_ms * float(sr) / 1000.0)
+    try:
+        off_samples = int(round(float(offset_ms) * float(sr) / 1000.0))
+    except (TypeError, ValueError):
+        off_samples = 0
+
+    tab_peaks = np.asarray(tab_env.peaks, dtype=np.int64)
+    mp3_peaks = np.asarray(mp3_env.peaks, dtype=np.int64)
+    if tab_peaks.size == 0 or mp3_peaks.size == 0:
+        return 0.0
+    if max_peaks > 0 and tab_peaks.size > max_peaks:
+        step = int(np.ceil(float(tab_peaks.size) / float(max_peaks)))
+        tab_peaks = tab_peaks[:: max(1, step)]
+    targets = tab_peaks + int(off_samples)
+    idx = np.searchsorted(mp3_peaks, targets, side="left")
+    hi = np.clip(idx, 0, mp3_peaks.size - 1)
+    lo = np.clip(idx - 1, 0, mp3_peaks.size - 1)
+    dist = np.minimum(np.abs(mp3_peaks[hi] - targets), np.abs(mp3_peaks[lo] - targets))
+    matched = int(np.count_nonzero(dist <= tol_samples))
+    return float(matched) / float(max(1, int(targets.size)))
 
 
 def correlation_score(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import os
 import time
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl
@@ -33,7 +34,12 @@ from core.builtin_demos import DEMO_CATALOG, create_builtin_demo_handle
 from core.count_in import clamp_count_in_bars, pulse_glyph
 from core.gp_importer import LazySongHandle, open_gp_file
 from core.models import Exercise, LoopRegion
-from core.peak_envelope import DEFAULT_HOP, tab_onsets_from_segments
+from core.peak_envelope import (
+    DEFAULT_HOP,
+    match_fraction,
+    tab_hf_onsets_from_segments,
+    tab_onsets_from_segments,
+)
 from core.perf_meter import PerfMeter
 from core.sync_map import SyncMap
 from core.synth_engine import SynthEngine
@@ -58,10 +64,13 @@ from ui.widgets.mixer_widget import MixerWidget
 from ui.widgets.mp3_controls_widget import MP3_FILTER
 from ui.widgets.feedback_scale_widget import FeedbackScaleWidget
 from ui.widgets.scroll_track_widget import ScrollTrackWidget
+from ui.widgets.sync_shift_panel import SyncShiftPanel, badge_state
 
 SUPPORTED_FILTER = "Guitar Pro (*.gp3 *.gp4 *.gp5 *.gpx *.gp *.gtp);;All files (*.*)"
 # C3.3: порог совпадения пиков, ниже которого показываем предупреждение
 AUTO_OFFSET_LOW_SCORE = 0.30
+# v3.0.0 (Фаза 3): доля совпавших пиков Tab/MP3 (±10 мс) для «✓ Совпадает»
+SYNC_MATCH_OK_FRACTION = 0.5
 
 STUDIO_QSS = """
 /* ===== Тёплая тёмная база (вдохновлено палисандром и тёплым светом) ===== */
@@ -99,6 +108,58 @@ QLabel.SyncBannerText {
 }
 QLabel { color: #f5eee6; }
 QLabel.Muted { color: #9c9186; font-size: 11px; }
+/* v3.0.0 (Фаза 3): компактная строка визуального сдвига MP3 */
+QLabel#SyncOffsetLabel {
+    color: #9c9186;
+    font-size: 12px;
+    font-weight: 700;
+}
+QLabel#SyncOffsetLabel[state="ok"] { color: #10b981; }
+QLabel#SyncOffsetLabel[state="warn"] { color: #f59e0b; }
+QLabel#SyncOffsetLabel[state="far"] { color: #ef4444; }
+/* v3.0.0: badge «±N мс» у транспорта (подписан на transport.mp3_offset_applied) */
+QLabel#Mp3OffsetBadge {
+    color: #9c9186;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border: 1px solid #241e1a;
+    border-radius: 6px;
+    background-color: #151210;
+}
+QLabel#Mp3OffsetBadge[state="ok"] { color: #10b981; border-color: #10b981; }
+QLabel#Mp3OffsetBadge[state="warn"] { color: #f59e0b; border-color: #f59e0b; }
+QLabel#Mp3OffsetBadge[state="far"] { color: #ef4444; border-color: #ef4444; }
+QLabel#SyncMatchLabel {
+    color: #9c9186;
+    font-size: 11px;
+    font-weight: 600;
+}
+QLabel#SyncMatchLabel[state="ok"] { color: #10b981; }
+QLabel#SyncMatchLabel[state="bad"] { color: #ef4444; }
+QLabel.SyncLegend {
+    color: #9c9186;
+    font-size: 11px;
+}
+QPushButton#SyncLegendToggle {
+    padding: 1px 4px;
+    font-weight: 700;
+    font-size: 11px;
+}
+QPushButton#SyncCompactBtn {
+    padding: 1px 8px;
+    font-size: 11px;
+    border-radius: 6px;
+}
+QPushButton#SyncCompactBtn[primary="true"] {
+    background-color: #059669;
+    border-color: #10b981;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#SyncCompactBtn[primary="true"]:hover {
+    background-color: #10b981;
+}
 QLabel.SectionHdr {
     color: #7a6f65;
     font-size: 10px;
@@ -394,12 +455,29 @@ class MainWindow(QMainWindow):
         self.sync_offset_ms: int = int(self.storage.load_sync_offset_ms())
         # C1: сдвиг привязки MP3/WAV (живёт в Mp3Binding → storage/tab_mp3.json)
         self.mp3_offset_ms: int = 0
+        self._mp3_offset_dragging: bool = False   # живой drag сдвига MP3 (мини-карта)
         # C2: режим редактирования опорных точек синхронизации (сессионный флаг)
         self.sync_edit_mode: bool = False
+        # v3.0.0 (Фаза 3): визуальный сдвиг MP3 — основной sync-режим;
+        # редактор опорных точек спрятан под «Дополнительно → Редактор точек»
+        self.sync_points_mode: bool = False
+        self.sync_onboarding_done: bool = False
+        try:
+            self.sync_onboarding_done = bool(self.storage.load_sync_onboarding_done())
+        except Exception:
+            self.sync_onboarding_done = False
+        self._last_sync_playhead_update: float = 0.0
         # C3.4: последняя отпущенная точка синхронизации (для «Проверить стык»)
         self._last_sync_point_index: int = -1
         # C3: транспонирование ±6 полутонов (только звук, Song и табы не меняются)
         self.pitch_semitones: int = 0
+        # v3.0.0 (Фаза 2): «режим новичка» — скрывает всё лишнее, сохраняется в settings.json
+        self.beginner_mode: bool = False
+        try:
+            self.beginner_mode = bool(self.storage.load_beginner_mode())
+        except Exception:
+            self.beginner_mode = False
+        self._beginner_saved_vis: dict = {}
 
         ensure_icon_files()
 
@@ -554,6 +632,15 @@ class MainWindow(QMainWindow):
         self._wait_timer.setInterval(100)
         self._wait_timer.timeout.connect(self._on_wait_tick)
 
+        # v3.0.0: живой сдвиг MP3 применяется СРАЗУ на каждый mouseMove
+        # (minimap.mp3_offset_dragged -> transport.set_mp3_offset(persist=False)),
+        # поэтому таймера живого применения нет. QTimer singleShot 110 мс —
+        # ТОЛЬКО для тяжёлого пересчёта «✓ Совпадает / ✗ Не совпадает».
+        self._mp3_match_timer = QTimer(self)
+        self._mp3_match_timer.setSingleShot(True)
+        self._mp3_match_timer.setInterval(110)
+        self._mp3_match_timer.timeout.connect(self._apply_live_mp3_match)
+
         # Миграция settings.json (B5.0): schema_version, диапазон sync_offset_ms
         success, warn_key = self.storage.migrate_settings()
         if not success or warn_key:
@@ -642,6 +729,9 @@ class MainWindow(QMainWindow):
                     self._change_sync_offset(10)
                     return True
             if key == Qt.Key_Escape and not event.isAutoRepeat():
+                # v3.0.0 (Фаза 3): в sync-режиме Esc отменяет неприменённый сдвиг MP3
+                if getattr(self, "sync_edit_mode", False) and self._sync_cancel_preview():
+                    return True
                 if self.transport and self.transport.is_playing:
                     self._stop_playback()
                 elif self.scrolltrack.clear_selection():
@@ -772,6 +862,8 @@ class MainWindow(QMainWindow):
         zgl.addWidget(self.btn_auto_zoom)
 
         hl.addWidget(zoom_group)
+        # v3.0.0 (Фаза 2): ссылка для «режима новичка» (скрыть пилюлю зума)
+        self.zoom_group = zoom_group
 
         hl.addStretch(1)
 
@@ -831,6 +923,13 @@ class MainWindow(QMainWindow):
         self.sync_banner_lbl.setProperty("class", "SyncBannerText")
         self.sync_banner_lbl.setWordWrap(True)
         sbl.addWidget(self.sync_banner_lbl, 1)
+        # v3.0.0 (Фаза 3): «Пропустить обучение» (sync_onboarding_done в settings.json)
+        self.sync_banner_skip = QPushButton("")
+        self.sync_banner_skip.setFocusPolicy(Qt.NoFocus)
+        self.sync_banner_skip.setFixedHeight(26)
+        self.sync_banner_skip.setVisible(False)
+        self.sync_banner_skip.clicked.connect(lambda _checked=False: self._on_sync_onboarding_skip())
+        sbl.addWidget(self.sync_banner_skip)
         main_lay.addWidget(self.sync_banner)
 
         # ===== Мини-карта + панель зума 1x/2x/4x (C3.1) =====
@@ -841,6 +940,13 @@ class MainWindow(QMainWindow):
         self.minimap.sync_map_changed.connect(self._on_minimap_sync_map_changed)
         self.minimap.zoom_changed.connect(self._on_minimap_zoom_changed)
         self.minimap.view_changed.connect(self._on_minimap_view_changed)
+        # v3.0.0: ОДИН путь жеста сдвига MP3 (три сигнала с РАЗНЫМИ именами —
+        # петля невозможна по построению):
+        #   minimap.mp3_offset_dragged        → transport.set_mp3_offset(persist=False)
+        #   minimap.mp3_offset_drag_released  → transport.set_mp3_offset(persist=True)
+        #   transport.mp3_offset_applied      → minimap.set_mp3_offset (ПАССИВНЫЙ сеттер)
+        self.minimap.mp3_offset_dragged.connect(self._on_mp3_offset_dragged)
+        self.minimap.mp3_offset_drag_released.connect(self._on_mp3_offset_drag_released)
         # C3.4: отпустили точку синхронизации — можно сразу проверить стык
         self.minimap.sync_overlay.point_released.connect(self._on_sync_point_released)
 
@@ -861,6 +967,15 @@ class MainWindow(QMainWindow):
         self.minimap_scroll.setVisible(False)
         self.minimap_scroll.valueChanged.connect(self._on_minimap_scrollbar_moved)
         main_lay.addWidget(self.minimap_scroll)
+
+        # ===== v3.0.0 (Фаза 3): панель визуального сдвига MP3 (счётчик, ±мс, Применить) =====
+        self.sync_shift_panel = SyncShiftPanel()
+        self.sync_shift_panel.setVisible(False)
+        self.sync_shift_panel.nudge_requested.connect(self._on_sync_nudge_requested)
+        self.sync_shift_panel.apply_requested.connect(self._on_sync_apply_offset)
+        self.sync_shift_panel.reset_requested.connect(self._on_sync_reset_offset)
+        self.sync_shift_panel.auto_fit_requested.connect(lambda: self._on_auto_align_mp3())
+        main_lay.addWidget(self.sync_shift_panel)
 
         # ===== E2: шкала обратной связи «Раньше / Точно / Позже» (видна при Feedback Mode) =====
         self.feedback_scale = FeedbackScaleWidget()
@@ -907,6 +1022,11 @@ class MainWindow(QMainWindow):
         self.mixer_panel.mp3_panel.mp3_load_requested.connect(self._on_mp3_load_requested)
         self.mixer_panel.mp3_panel.mp3_remove_requested.connect(self._on_mp3_remove_requested)
         self.mixer_panel.mp3_panel.balance_changed.connect(self._on_mp3_balance_changed)
+        # v3.0.0 (Фаза 1): мёртвые зоны слайдера — mute MP3/синта + сохранение положения
+        self.mixer_panel.mp3_panel.mute_changed.connect(self._on_mp3_mute_changed)
+        self.mixer_panel.mp3_panel.balance_value_changed.connect(
+            self._on_mp3_balance_value_changed
+        )
         # C3.4: прямые кнопки синхронизации в панели MP3
         self.mixer_panel.mp3_panel.sync_toggle_requested.connect(self._on_sync_toggle_ui)
         self.mixer_panel.mp3_panel.sync_auto_align_requested.connect(
@@ -920,6 +1040,11 @@ class MainWindow(QMainWindow):
         )
         # C3: транспонирование ±6 полутонов
         self.mixer_panel.pitch_panel.pitch_changed.connect(self._on_pitch_changed)
+        # v3.0.0 (Фаза 1): восстановить положение слайдера «Синт ↔ Ориг» (mp3_balance)
+        try:
+            self.mixer_panel.mp3_panel.set_balance_value(int(self.storage.load_mp3_balance()))
+        except Exception:
+            pass
         main_lay.addWidget(self.mixer_panel)
 
         # ===== Нижний транспортный док (3 карточки) =====
@@ -973,6 +1098,13 @@ class MainWindow(QMainWindow):
         self.pos_lbl = QLabel()
         self.pos_lbl.setProperty("class", "Muted")
         nl.addWidget(self.pos_lbl)
+
+        # v3.0.0: badge «±N мс» у транспорта (подписан на transport.mp3_offset_applied)
+        self.mp3_badge = QLabel("")
+        self.mp3_badge.setObjectName("Mp3OffsetBadge")
+        self.mp3_badge.setProperty("state", "neutral")
+        self.mp3_badge.setVisible(False)
+        nl.addWidget(self.mp3_badge, 0, Qt.AlignLeft)
         dl.addWidget(c_nav)
 
         # --- Карточка 2: Петля A–B и тренировка ---
@@ -1035,6 +1167,11 @@ class MainWindow(QMainWindow):
             b = QPushButton(lbl)
             b.setFocusPolicy(Qt.NoFocus)
             b.clicked.connect(lambda _=False, d=delta: self._change_bpm(d))
+            # v3.0.0 (Фаза 2): ссылки на кнопки темпа (замедление/ускорение)
+            if delta < 0:
+                self.btn_bpm_minus = b
+            else:
+                self.btn_bpm_plus = b
             t_row.addWidget(b)
 
         self.speed_lbl = QLabel("120 / 120 BPM (100%)")
@@ -1064,6 +1201,11 @@ class MainWindow(QMainWindow):
 
         # Ссылка для совместимости со старыми вызовами (если где-то ещё используется)
         self.mix_summary_lbl = self.status_info_lbl
+        # v3.0.0 (Фаза 2): применить сохранённый «режим новичка» (без перезаписи settings.json)
+        try:
+            self._apply_beginner_mode(bool(getattr(self, "beginner_mode", False)), save=False)
+        except Exception:
+            pass
 
     # --- Иконки и текст кнопок ---
 
@@ -1155,11 +1297,15 @@ class MainWindow(QMainWindow):
         self._refresh_resume_button()
         self.minimap.set_language(self.lang)
         self.minimap_zoom.set_language(self.lang)
+        if getattr(self, "sync_shift_panel", None) is not None:
+            self.sync_shift_panel.set_language(self.lang)
         self.fretboard.set_language(self.lang)
         if getattr(self, "feedback_scale", None) is not None:
             self.feedback_scale.set_language(self.lang)
         self.mixer_panel.mp3_panel.set_language(self.lang)
         self.mixer_panel.pitch_panel.set_language(self.lang)
+        # v3.0.0: badge «±N мс» — единицы «мс/ms» по языку
+        self._update_offset_badge(int(getattr(self, "mp3_offset_ms", 0) or 0))
         self._sync_minimap_loop_visuals()
         self._update_mix_summary()
         self._update_speed_label()
@@ -1189,26 +1335,30 @@ class MainWindow(QMainWindow):
 
     def _update_mix_summary(self) -> None:
         L = self.lang
+        # v3.0.0 (Фаза 2): «режим новичка» — в статус-баре только ключевое
+        beginner = bool(getattr(self, "beginner_mode", False))
         mix_keys = ("mix_full", "mix_guide", "mix_minus")
         metro_keys = ("metro_all", "metro_bar1", "metro_off")
         lp_txt = f" · {self._safe_tr('chk_lp', 'Listen→Play', 'Listen→Play')}" if self.listen_play_mode else ""
+        details: list[str] = []
+        sync_txt = ""
         if self.sync_offset_ms != 0:
             if L == "ru":
                 sync_txt = f" · сдвиг {self.sync_offset_ms:+d} мс"
             else:
                 sync_txt = f" · sync {self.sync_offset_ms:+d} ms"
-        else:
-            sync_txt = ""
-        # C3.3: сдвиг привязки MP3 виден в статус-баре (в т.ч. после авто-оценки)
-        mp3_txt = ""
+            details.append(sync_txt.strip(" ·"))
+        # C3.3: сдвиг привязки MP3 — подробность (tooltip), в тексте не дублируется
         if int(getattr(self, "mp3_offset_ms", 0) or 0) != 0:
             mp3_tpl = self._safe_tr(
                 "sync_auto_offset_result", "Сдвиг MP3: {0:+d} мс", "MP3 offset: {0:+d} ms"
             )
             try:
-                mp3_txt = " · " + mp3_tpl.format(int(self.mp3_offset_ms))
+                mp3_detail = mp3_tpl.format(int(self.mp3_offset_ms))
             except Exception:
-                mp3_txt = ""
+                mp3_detail = ""
+            if mp3_detail:
+                details.append(mp3_detail)
         mix_fb = ("Партия слышна", "Гид", "Минус")
         met_fb = ("Метро: Все доли", "Метро: 1-я доля", "Метро: Выкл")
         idx_mix = self.track_mix_mode % 3
@@ -1216,14 +1366,14 @@ class MainWindow(QMainWindow):
         mix_txt = self._safe_tr(mix_keys[idx_mix], mix_fb[idx_mix], mix_fb[idx_mix])
         met_txt = self._safe_tr(metro_keys[idx_met], met_fb[idx_met], met_fb[idx_met])
         ci_txt = self._count_in_suffix()
-        # C3: подпись текущего строя (только если транспонирование включено)
-        pitch_txt = ""
+        # C3: строй — подробность (tooltip), в тексте не дублируется
         if int(getattr(self, "pitch_semitones", 0) or 0) != 0:
             tpl = self._safe_tr("pitch_status", "Строй: {0:+d}", "Transpose: {0:+d}")
             try:
-                pitch_txt = " · " + tpl.format(int(self.pitch_semitones))
+                pitch_detail = tpl.format(int(self.pitch_semitones))
             except Exception:
-                pitch_txt = " · {0:+d}".format(int(self.pitch_semitones))
+                pitch_detail = "{0:+d}".format(int(self.pitch_semitones))
+            details.append(pitch_detail)
         focus_txt = ""
         if self.focus_mode:
             focus_txt = f" · {self._safe_tr('focus_hint', 'Фокус: F11/Esc — вернуть карточки', 'Focus: F11/Esc to restore panels')}"
@@ -1242,6 +1392,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 cnt = str(n)
             sync_edit_txt = f" · {cnt}"
+            details.append(cnt)
         # E2 (v3.0.0): Wait Mode — индикатор «⏸ Ждём ноту...» / подсказка после таймаута
         wait_txt = ""
         _t = getattr(self, "transport", None)
@@ -1265,10 +1416,27 @@ class MainWindow(QMainWindow):
         banner_sync = getattr(self, "_sync_sync_banner", None)
         if callable(banner_sync):
             banner_sync()
+        # v3.0.0 (Фаза 2): в «режиме новичка» — минимум суффиксов
+        if beginner:
+            lp_txt = ""
+            sync_txt = ""
+            sync_edit_txt = ""
+            wait_txt = ""
         self.status_info_lbl.setText(
-            f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{mp3_txt}{pitch_txt}{focus_txt}"
-            f"{sync_edit_txt}{wait_txt}"
+            f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{focus_txt}{sync_edit_txt}{wait_txt}"
         )
+        # v3.0.0 (Фаза 2): второстепенные подробности (сдвиг MP3, строй, точки) — в tooltip
+        tip = self._safe_tr(
+            "status_more_hint",
+            "Подробности — во всплывающей подсказке",
+            "Details are in the tooltip",
+        )
+        if details:
+            tip = " · ".join(details) + " · " + tip
+        try:
+            self.status_info_lbl.setToolTip(tip)
+        except Exception:
+            pass
 
     # --- Главное меню ⋯ ---
 
@@ -1280,6 +1448,90 @@ class MainWindow(QMainWindow):
         """
         ctrl = getattr(self, "menu_ctrl", None) or MenuController(self)
         ctrl.show_main_menu()
+
+    # --- v3.0.0 (Фаза 2): «режим новичка» ---
+
+    def _beginner_hide_widgets(self) -> list:
+        """Виджеты, которые скрывает «режим новичка» (остаются таб, старт, петля, темп, MP3, громкость)."""
+        names = (
+            "btn_resume",
+            "btn_demos",
+            "lbl_track",
+            "track_combo",
+            "lbl_track_b",
+            "track_b_combo",
+            "zoom_group",
+            "btn_main_menu",
+            "btn_b0",
+            "btn_bar_prev",
+            "btn_bar_next",
+            "btn_clean_pass",
+            "btn_practice_menu",
+        )
+        widgets = []
+        for name in names:
+            w = getattr(self, name, None)
+            if w is not None:
+                widgets.append(w)
+        return widgets
+
+    def _on_beginner_mode_toggled(self, checked: bool) -> None:
+        """Пункт меню «Вид → Режим новичка»."""
+        self._apply_beginner_mode(bool(checked), save=True)
+
+    def _apply_beginner_mode(self, enabled: bool, save: bool = True) -> None:
+        """Скрывает/возвращает второстепенные элементы («режим новичка»).
+
+        При включении остаются: «Открыть таб», «Старт», петля A–B, темп (-5/+5/½),
+        карточка MP3 (привязать/баланс/слайдер) и громкость дорожек.
+        Скрываются: демо, выбор партий, зум, «⋯», шаги по тактам, «Чистый проход»,
+        меню упражнений, «Строй» (транспонирование), «Учитель» и «Синхронизация MP3».
+        """
+        enabled = bool(enabled)
+        widgets = self._beginner_hide_widgets()
+        mixer = getattr(self, "mixer_panel", None)
+        pitch_card = getattr(mixer, "_pitch_card", None) if mixer is not None else None
+        if enabled:
+            if not self._beginner_saved_vis:
+                saved = {}
+                for w in widgets:
+                    saved[w] = not w.isHidden()
+                if pitch_card is not None:
+                    saved[pitch_card] = not pitch_card.isHidden()
+                if mixer is not None:
+                    saved[mixer] = not mixer.isHidden()
+                self._beginner_saved_vis = saved
+            # редактор точек синхронизации в режиме новичка недоступен
+            if getattr(self, "sync_edit_mode", False):
+                try:
+                    self._set_sync_edit_mode(False)
+                except Exception:
+                    pass
+            for w in widgets:
+                w.setVisible(False)
+            if pitch_card is not None:
+                pitch_card.setVisible(False)
+            if mixer is not None:
+                mixer.setVisible(True)
+        else:
+            saved = self._beginner_saved_vis or {}
+            for w in widgets:
+                w.setVisible(bool(saved.get(w, True)))
+            if pitch_card is not None:
+                pitch_card.setVisible(bool(saved.get(pitch_card, True)))
+            if mixer is not None:
+                mixer.setVisible(bool(saved.get(mixer, False)))
+            self._beginner_saved_vis = {}
+        self.beginner_mode = enabled
+        if save:
+            try:
+                self.storage.save_beginner_mode(enabled)
+            except Exception:
+                pass
+        try:
+            self._update_mix_summary()
+        except Exception:
+            pass
 
     # --- Меню ---
 
@@ -1333,42 +1585,57 @@ class MainWindow(QMainWindow):
         menu.exec(self.btn_practice_menu.mapToGlobal(self.btn_practice_menu.rect().bottomLeft()))
 
     def _on_show_audio_menu(self) -> None:
+        """Меню «Звук и метроном ▾»: верхний уровень — Звук / Учитель / Синхронизация MP3 / Вид.
+
+        В «режиме новичка» остаются только «Звук и метроном» и «Вид» (фокус +
+        выход из режима новичка). Подменю «Синхронизация MP3» (sync_menu_toggle,
+        sync_menu_reset, слоты _on_toggle_sync_edit_mode / _on_reset_sync_points,
+        setCheckable(True)) собирает MenuController.build_mp3_sync_submenu.
+        """
         L = self.lang
+        beginner = bool(getattr(self, "beginner_mode", False))
         menu = QMenu(self)
+        menu_ctrl = getattr(self, "menu_ctrl", None) or MenuController(self)
+
+        # --- Верхний уровень 1: «Звук и метроном» (базовые звуковые пункты) ---
+        sound = menu.addMenu(
+            icon("sliders", "#f5eee6", 16),
+            self._safe_tr("menu_sound_metro", "Звук и метроном", "Sound & metronome"),
+        )
         mix_keys = ("mix_full", "mix_guide", "mix_minus")
         mix_fb = ("Партия слышна", "Гид", "Минус")
         idx_mix = self.track_mix_mode % 3
-        a_mix = menu.addAction(
+        a_mix = sound.addAction(
             icon("volume", "#f5eee6", 16),
             self._safe_tr(mix_keys[idx_mix], mix_fb[idx_mix], mix_fb[idx_mix]),
         )
         a_mix.triggered.connect(self._on_cycle_mix_mode)
 
-        a_lp = menu.addAction(self._safe_tr("chk_lp", "Режим «Послушать → Сыграть»", "Listen → Play mode"))
+        a_lp = sound.addAction(self._safe_tr("chk_lp", "Режим «Послушать → Сыграть»", "Listen → Play mode"))
         a_lp.setCheckable(True)
         a_lp.setChecked(self.listen_play_mode)
         a_lp.toggled.connect(self._on_listen_play_toggled)
 
         mixer_fb = "Микшер" if L == "ru" else "Mixer"
-        a_mixer = menu.addAction(icon("sliders", "#f5eee6", 16), self._safe_tr("btn_mixer", mixer_fb, mixer_fb))
+        a_mixer = sound.addAction(icon("sliders", "#f5eee6", 16), self._safe_tr("btn_mixer", mixer_fb, mixer_fb))
         a_mixer.setCheckable(True)
         a_mixer.setChecked(self.mixer_panel.isVisible())
         a_mixer.toggled.connect(self.mixer_panel.setVisible)
 
-        menu.addSeparator()
+        sound.addSeparator()
         metro_keys = ("metro_all", "metro_bar1", "metro_off")
         met_fb = ("Метр: Все доли", "Метр: 1-я доля", "Метр: Выкл")
         idx_met = self.metro_mode_idx % 3
-        a_metro = menu.addAction(
+        a_metro = sound.addAction(
             icon("timer", "#f5eee6", 16),
             self._safe_tr(metro_keys[idx_met], met_fb[idx_met], met_fb[idx_met]),
         )
         a_metro.triggered.connect(self._on_cycle_metro_mode)
 
         # B5.4: «Отсчёт и разгон» (сборка — в ui/controllers/count_in_controller.py)
-        (getattr(self, "count_in_ctrl", None) or CountInController(self)).build_submenu(menu)
+        (getattr(self, "count_in_ctrl", None) or CountInController(self)).build_submenu(sound)
 
-        wa = QWidgetAction(menu)
+        wa = QWidgetAction(sound)
         w_box = QWidget()
         wl = QHBoxLayout(w_box)
         wl.setContentsMargins(14, 4, 14, 4)
@@ -1383,9 +1650,9 @@ class MainWindow(QMainWindow):
         sld.valueChanged.connect(self._on_metro_vol_changed)
         wl.addWidget(sld)
         wa.setDefaultWidget(w_box)
-        menu.addAction(wa)
+        sound.addAction(wa)
 
-        hint_act = menu.addAction(
+        hint_act = sound.addAction(
             icon("lightbulb", "#fbbf24", 15),
             "Петля ≤20 сек → тон сохраняется"
             if L == "ru"
@@ -1393,9 +1660,9 @@ class MainWindow(QMainWindow):
         )
         hint_act.setEnabled(False)
 
-        menu.addSeparator()
+        sound.addSeparator()
 
-        wa_sync = QWidgetAction(menu)
+        wa_sync = QWidgetAction(sound)
         s_box = QWidget()
         sl = QHBoxLayout(s_box)
         sl.setContentsMargins(14, 4, 14, 4)
@@ -1433,17 +1700,19 @@ class MainWindow(QMainWindow):
             sl.addWidget(b)
 
         wa_sync.setDefaultWidget(s_box)
-        menu.addAction(wa_sync)
+        sound.addAction(wa_sync)
 
-        # C1: привязка MP3/WAV — привязать / отвязать / сдвиг ±10 мс.
-        # Сборка подменю — в ui/controllers/menu_controller.py (build_mp3_submenu):
-        # пункты sync_menu_toggle (setCheckable(True), слот _on_toggle_sync_edit_mode),
-        # sync_menu_reset (слот _on_reset_sync_points), авто-оценка сдвига MP3.
-        menu_ctrl = getattr(self, "menu_ctrl", None) or MenuController(self)
-        menu_ctrl.build_mp3_submenu(menu)
+        # --- Верхний уровень 2/3: «Учитель» и «Синхронизация MP3» (скрыты в режиме новичка) ---
+        if not beginner:
+            menu.addSeparator()
+            # E2: «Учитель» (Feedback Mode, Wait Mode, режим анализа, допуск, таймаут)
+            menu_ctrl.build_teacher_submenu(menu)
+            # C1–C3.4: «Синхронизация MP3» (привязать/отвязать, сдвиг ±10 мс, точки, сброс, авто-подгон)
+            menu_ctrl.build_mp3_sync_submenu(menu)
 
-        # E2 (v3.0.0): подменю «Feedback Mode» (вкл/выкл, режим, допуск, задержка)
-        (getattr(self, "menu_ctrl", None) or MenuController(self)).build_feedback_submenu(menu)
+        # --- Верхний уровень 4: «Вид» (фокус, зум мини-карты, скроллбар, режим новичка) ---
+        menu.addSeparator()
+        menu_ctrl.build_view_submenu(menu, simple=beginner)
 
         menu.exec(self.btn_audio_menu.mapToGlobal(self.btn_audio_menu.rect().bottomLeft()))
 
@@ -1479,8 +1748,14 @@ class MainWindow(QMainWindow):
                 self.minimap_zoom.setVisible(False)
             if getattr(self, "minimap_scroll", None) is not None:
                 self.minimap_scroll.setVisible(False)
+            # v3.0.0 (Фаза 3): панель сдвига MP3 живёт под мини-картой — тоже скрываем
+            if getattr(self, "sync_shift_panel", None) is not None:
+                self.sync_shift_panel.setVisible(False)
         else:
             self._sync_minimap_zoom_controls()
+            panel_state = getattr(self, "_sync_shift_panel_state", None)
+            if callable(panel_state):
+                panel_state()
         self.guitar_hud.setVisible(active)
         if active:
             self.mixer_panel.setVisible(False)
@@ -1547,13 +1822,18 @@ class MainWindow(QMainWindow):
             t.mp3_error.connect(self._on_mp3_error_ui)
             t.peaks_ready.connect(self._on_peaks_ready_ui)
             t.bank_error.connect(self._on_bank_error_ui)
+            # v3.0.0: единственный обратный сигнал сдвига MP3 — badge/панель/мини-карта
+            t.mp3_offset_applied.connect(self._on_mp3_offset_applied)
         except Exception:
             pass
-        # Текущий баланс слайдера переносим на новый микшер
+        # Текущий баланс слайдера + mute-зоны переносим на новый микшер
         try:
             synth_gain, mp3_gain = panel.balance()
             t.mp3_mixer.set_synth_gain(synth_gain)
             t.mp3_mixer.set_mp3_gain(mp3_gain)
+            mp3_muted, synth_muted = panel.mute_state()
+            t.mp3_mixer.set_mp3_muted(bool(mp3_muted))
+            t.mp3_mixer.set_synth_muted(bool(synth_muted))
         except Exception:
             pass
         # C1: предупреждение хранилища привязок (read_only / версия новее целевой)
@@ -1609,6 +1889,8 @@ class MainWindow(QMainWindow):
         # C3.4: без MP3 кнопки синхронизации недоступны
         self.mixer_panel.mp3_panel.set_sync_available(False)
         self._last_sync_point_index = -1
+        # v3.0.0: сдвиг MP3 сбрасывается вместе с привязкой (Transport + badge/кэш)
+        self._on_mp3_offset_applied(0)
         # C2: без MP3 редактор точек синхронизации неактуален
         self._set_sync_edit_mode(False)
         self.minimap.set_sync_map(SyncMap())
@@ -1625,6 +1907,23 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _on_mp3_mute_changed(self, mp3_muted: bool, synth_muted: bool) -> None:
+        """v3.0.0 (Фаза 1): мёртвые зоны слайдера «Синт ↔ Ориг» — mute MP3/синтезатора."""
+        if self.transport is None:
+            return
+        try:
+            self.transport.mp3_mixer.set_mp3_muted(bool(mp3_muted))
+            self.transport.mp3_mixer.set_synth_muted(bool(synth_muted))
+        except Exception:
+            pass
+
+    def _on_mp3_balance_value_changed(self, value: int) -> None:
+        """v3.0.0 (Фаза 1): сохраняем положение слайдера баланса (ключ mp3_balance)."""
+        try:
+            self.storage.save_mp3_balance(int(value))
+        except Exception:
+            pass
+
     def _on_mp3_progress_ui(self, fraction: float) -> None:
         self.mixer_panel.mp3_panel.set_loading(fraction)
 
@@ -1638,6 +1937,15 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self._sync_sync_overlay_from_transport()
+            # v3.0.0: badge «±N мс» и кэш сдвига мини-карты — из Transport
+            self._on_mp3_offset_applied(int(getattr(self.transport, "mp3_offset_ms", 0) or 0))
+        # v3.0.0 (Фаза 3): панель сдвига — актуальные счётчик и совпадение пиков
+        state = getattr(self, "_sync_shift_panel_state", None)
+        if callable(state):
+            try:
+                state()
+            except Exception:
+                pass
 
     def _on_mp3_error_ui(self, payload: str) -> None:
         self.mixer_panel.mp3_panel.set_error(payload)
@@ -1655,21 +1963,279 @@ class MainWindow(QMainWindow):
         self.warn_banner.setVisible(True)
 
     def _set_mp3_offset(self, ms: int) -> None:
-        self.mp3_offset_ms = int(ms)
-        if self.transport is not None:
-            try:
-                self.transport.set_mp3_offset(self.mp3_offset_ms)
-            except Exception:
-                pass
-        if self.lang == "ru":
-            self.pos_lbl.setText(f"Сдвиг MP3: {self.mp3_offset_ms:+d} мс")
-        else:
-            self.pos_lbl.setText(f"MP3 offset: {self.mp3_offset_ms:+d} ms")
-        self._sync_peaks_to_minimap()
-        self._update_mix_summary()
+        """v3.0.0: явный сдвиг (меню ±мс / «Сброс» / авто-подгон).
+
+        Единственный путь — transport.set_mp3_offset(value, persist=True):
+        значение и запись в tab_mp3.json делает Transport, а обратно приходит
+        сигнал mp3_offset_applied (badge/панель/мини-карта читают одно значение).
+        """
+        value = int(ms)
+        t = getattr(self, "transport", None)
+        if t is None:
+            self._on_mp3_offset_applied(value)
+            return
+        try:
+            t.set_mp3_offset(value, persist=True)
+        except Exception:
+            pass
+        # Transport мог не эмитить (значение не менялось) — синхронизируем UI сами
+        try:
+            applied = int(getattr(t, "mp3_offset_ms", value))
+        except Exception:
+            applied = value
+        self._on_mp3_offset_applied(applied)
 
     def _change_mp3_offset(self, delta: int) -> None:
-        self._set_mp3_offset(self.mp3_offset_ms + int(delta))
+        t = getattr(self, "transport", None)
+        base = int(getattr(t, "mp3_offset_ms", self.mp3_offset_ms)) if t is not None else self.mp3_offset_ms
+        self._set_mp3_offset(int(base) + int(delta))
+
+    # --- v3.0.0 (Фаза 3): визуальный сдвиг MP3 (одна общая дорожка пиков, drag/колесо) ---
+
+    def _sync_shift_panel_state(self) -> None:
+        """Панель сдвига видна только в sync-режиме; счётчик и совпадение — актуальны."""
+        panel = getattr(self, "sync_shift_panel", None)
+        if panel is None:
+            return
+        active = bool(getattr(self, "sync_edit_mode", False))
+        panel.set_language(self.lang)
+        panel.setVisible(active)
+        if active:
+            offset = self._sync_current_preview_offset()
+            panel.set_offset_ms(offset)
+            panel.set_match(self._sync_match_state(offset))
+
+    def _sync_current_preview_offset(self) -> int:
+        """v3.0.0: сдвиг MP3 — ИСТОЧНИК ИСТИНЫ transport.mp3_offset_ms.
+
+        Предпросмотра больше нет: живой сдвиг применяется сразу и возвращается
+        сигналом mp3_offset_applied (кэш мини-карты синхронизирован).
+        """
+        t = getattr(self, "transport", None)
+        if t is not None:
+            try:
+                return int(getattr(t, "mp3_offset_ms", 0) or 0)
+            except Exception:
+                pass
+        return int(getattr(self, "mp3_offset_ms", 0) or 0)
+
+    def _sync_match_state(self, offset_ms: int) -> str:
+        """'ok' / 'bad' / 'none' — совпадают ли пики Tab и MP3 при сдвиге (±10 мс)."""
+        t = getattr(self, "transport", None)
+        if t is None:
+            return "none"
+        tab_env = getattr(t, "tab_peak_envelope", None)
+        mp3_env = getattr(t, "mp3_peak_envelope", None)
+        if tab_env is None or mp3_env is None:
+            return "none"
+        if getattr(tab_env, "is_empty", True) or getattr(mp3_env, "is_empty", True):
+            return "none"
+        try:
+            fraction = match_fraction(tab_env, mp3_env, int(offset_ms))
+        except Exception:
+            return "none"
+        return "ok" if fraction >= SYNC_MATCH_OK_FRACTION else "bad"
+
+    # --- v3.0.0: ОДИН путь применения сдвига MP3 (три сигнала, разные имена) ---
+    #   minimap.mp3_offset_dragged        → _on_mp3_offset_dragged (persist=False)
+    #   minimap.mp3_offset_drag_released  → _on_mp3_offset_drag_released (persist=True)
+    #   transport.mp3_offset_applied      → _on_mp3_offset_applied (пассивный сеттер)
+    # Обратный путь НИЧЕГО не эмитит и НЕ вызывает update() у мини-карты из сеттера,
+    # поэтому петля невозможна по построению.
+
+    def _on_mp3_offset_dragged(self, total_ms: int) -> None:
+        """Живой сдвиг из мини-карты (каждый mouseMove): persist=False.
+
+        Ресемплер НЕ запускается, tab_mp3.json НЕ пишется — меняется только
+        OffsetConfig.mp3_offset_ms (MP3 сдвигается аффинным снимком).
+        Тяжёлый пересчёт match_fraction — с дебаунсом 110 мс (restart).
+        """
+        try:
+            value = int(total_ms)
+        except (TypeError, ValueError):
+            return
+        # живой drag: тяжёлые обновления (match_fraction, tooltip) — на mouseRelease
+        self._mp3_offset_dragging = True
+        t = getattr(self, "transport", None)
+        if t is not None:
+            try:
+                t.set_mp3_offset(value, persist=False)
+            except Exception:
+                pass
+        timer = getattr(self, "_mp3_match_timer", None)
+        if timer is not None:
+            try:
+                timer.start()  # restart: singleShot 110 мс
+            except Exception:
+                pass
+
+    def _on_mp3_offset_drag_released(self, total_ms: int) -> None:
+        """Конец drag: фиксация сдвига в tab_mp3.json через Transport (persist=True).
+
+        Прямой записи в TabMp3Store из мини-карты нет — только Transport.
+        """
+        try:
+            value = int(total_ms)
+        except (TypeError, ValueError):
+            return
+        timer = getattr(self, "_mp3_match_timer", None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        t = getattr(self, "transport", None)
+        if t is not None:
+            try:
+                t.set_mp3_offset(value, persist=True)
+            except Exception:
+                pass
+        self._mp3_offset_dragging = False
+        self._apply_live_mp3_match()
+        self._update_mix_summary()
+
+    def _on_mp3_offset_applied(self, total_ms: int) -> None:
+        """Transport применил сдвиг — badge, панель и мини-карта показывают ОДНО значение.
+
+        Мини-карта получает значение ПАССИВНЫМ сеттером (без emit и без update),
+        перерисовку запускает окно.
+        """
+        try:
+            value = int(total_ms)
+        except (TypeError, ValueError):
+            return
+        self.mp3_offset_ms = value
+        minimap = getattr(self, "minimap", None)
+        setter = getattr(minimap, "set_mp3_offset", None)
+        if callable(setter):
+            try:
+                setter(value)
+            except Exception:
+                pass
+            try:
+                minimap.update()
+            except Exception:
+                pass
+        panel = getattr(self, "sync_shift_panel", None)
+        if panel is not None:
+            try:
+                panel.set_offset_ms(value)
+            except Exception:
+                pass
+        self._update_offset_badge(value)
+        # во время живого drag тяжёлые пересчёты отложены до mouseRelease
+        if not getattr(self, "_mp3_offset_dragging", False):
+            if panel is not None:
+                try:
+                    panel.set_match(self._sync_match_state(value))
+                except Exception:
+                    pass
+            self._update_mix_summary()
+
+    def _update_offset_badge(self, value: int) -> None:
+        """v3.0.0: badge «±N мс» у транспорта (neutral/ok/warn/far по |сдвигу|)."""
+        badge = getattr(self, "mp3_badge", None)
+        if badge is None:
+            return
+        try:
+            ms = int(value)
+        except (TypeError, ValueError):
+            ms = 0
+        t = getattr(self, "transport", None)
+        available = bool(getattr(t, "mp3_available", False)) if t is not None else False
+        try:
+            badge.setVisible(bool(available or ms != 0))
+            unit = "мс" if self.lang == "ru" else "ms"
+            badge.setText(f"{ms:+d} {unit}")
+            state = badge_state(ms)
+            if badge.property("state") != state:
+                badge.setProperty("state", state)
+                badge.style().unpolish(badge)
+                badge.style().polish(badge)
+        except Exception:
+            pass
+
+    def _apply_live_mp3_match(self) -> None:
+        """v3.0.0: «✓ Совпадает / ✗ Не совпадает» (только тяжёлый пересчёт)."""
+        panel = getattr(self, "sync_shift_panel", None)
+        if panel is None:
+            return
+        value = self._sync_current_preview_offset()
+        try:
+            panel.set_match(self._sync_match_state(value))
+        except Exception:
+            pass
+
+    def _on_sync_nudge_requested(self, delta_ms: int) -> None:
+        """Кнопки ±мс: ПРЯМОЙ путь — transport.set_mp3_offset(value, persist=True).
+
+        Панель — не мини-карта, сигнал mp3_offset_dragged ей не нужен.
+        ЗНАК: «+» → offset увеличивается (пики MP3 визуально едут влево).
+        """
+        t = getattr(self, "transport", None)
+        if t is None:
+            return
+        try:
+            value = int(getattr(t, "mp3_offset_ms", 0) or 0) + int(delta_ms)
+            t.set_mp3_offset(value, persist=True)
+            applied = int(getattr(t, "mp3_offset_ms", value))
+        except Exception:
+            return
+        self._on_mp3_offset_applied(applied)
+        self._sync_shift_panel_state()
+
+    def _on_sync_apply_offset(self) -> None:
+        """«Сохранить»: фиксация сдвига в tab_mp3.json через Transport.
+
+        Живой сдвиг уже применён (persist=False на каждом mouseMove) и
+        зафиксирован на mouseRelease. Кнопка подтверждает запись: значение
+        берётся из transport.mp3_offset_ms (источник истины), запись — только
+        через Transport (persist=True). Неизменное значение — no-op.
+        """
+        t = getattr(self, "transport", None)
+        value = int(self._sync_current_preview_offset())
+        if t is not None:
+            try:
+                t.set_mp3_offset(value, persist=True)
+            except Exception:
+                pass
+        self._on_mp3_offset_applied(value)
+        self._sync_shift_panel_state()
+        panel = getattr(self, "sync_shift_panel", None)
+        saver = getattr(panel, "set_saved_hint", None)
+        if callable(saver):
+            try:
+                saver(True)
+            except Exception:
+                pass
+        self._update_mix_summary()
+
+    def _on_sync_reset_offset(self) -> None:
+        """«Сброс»: сдвиг MP3 в 0 сразу — live + persist, БЕЗ подтверждения."""
+        t = getattr(self, "transport", None)
+        if t is not None:
+            try:
+                t.set_mp3_offset(0, persist=True)
+            except Exception:
+                pass
+        self._on_mp3_offset_applied(0)
+        self._sync_shift_panel_state()
+
+    def _sync_cancel_preview(self) -> bool:
+        """Esc/выход из режима: неприменённого сдвига больше нет (всегда False).
+
+        Живой сдвиг применяется сразу и фиксируется на mouseRelease — отменять
+        нечего; панель просто обновляет счётчик из transport.mp3_offset_ms.
+        """
+        self._sync_shift_panel_state()
+        return False
+
+    def _on_sync_points_mode_toggled(self, checked: bool) -> None:
+        """«Дополнительно → Редактор точек» (продвинутый режим для rubato)."""
+        ctrl = getattr(self, "sync_ctrl", None) or SyncController(self)
+        setter = getattr(ctrl, "set_points_mode", None)
+        if callable(setter):
+            setter(bool(checked))
 
     # --- C3: транспонирование ±6 полутонов (только звук) ---
 
@@ -1726,6 +2292,13 @@ class MainWindow(QMainWindow):
         sync_peaks = getattr(self, "_sync_peaks_to_minimap", None)
         if callable(sync_peaks):
             sync_peaks()
+        # v3.0.0: рамка «видимое окно табов» и курсор на карте — как на табах
+        viewport = getattr(self, "_sync_minimap_tab_viewport", None)
+        if callable(viewport):
+            try:
+                viewport()
+            except Exception:
+                pass
 
     def _on_minimap_sync_map_changed(self, sync_map) -> None:
         """Пользователь подвинул точки на мини-карте — обновляем транспорт.
@@ -1765,28 +2338,92 @@ class MainWindow(QMainWindow):
     # --- C3.3: пики Tab/MP3 на мини-карте и авто-оценка сдвига MP3 ---
 
     def _sync_peaks_to_minimap(self) -> None:
-        """C3.3: передаёт огибающие пиков Tab/MP3 и сдвиг MP3 в мини-карту."""
+        """C3.3: передаёт огибающие пиков Tab/MP3 и сдвиг MP3 в мини-карту.
+
+        v3.0.0 (Фазы A/C): для MP3 передаётся плотная амплитудная огибающая
+        (не пустеет на плотном миксе) и ВЧ-огибающая опорных атак; для табов —
+        огибающая атак и ВЧ-огибающая высоких нот. Если MP3 привязан, а пиков
+        ещё нет/они пусты — панель показывает подсказку вместо пустой дорожки.
+        """
         minimap = getattr(self, "minimap", None)
         if minimap is None:
             return
         tab_env = None
+        tab_hf = None
         mp3_env = None
+        mp3_hf = None
         offset_ms = int(getattr(self, "mp3_offset_ms", 0) or 0)
         t = self.transport
         if t is not None:
             try:
                 tab_env = getattr(t, "tab_peak_envelope", None)
-                mp3_env = getattr(t, "mp3_peak_envelope", None)
+                tab_hf = getattr(t, "tab_hf_envelope", None)
+                mp3_peak = getattr(t, "mp3_peak_envelope", None)
+                mp3_amp = getattr(t, "mp3_amp_envelope", None)
+                mp3_hf = getattr(t, "mp3_hf_envelope", None)
+                if mp3_amp is not None and not getattr(mp3_amp, "is_empty", True):
+                    mp3_env = mp3_amp
+                else:
+                    mp3_env = mp3_peak
                 offset_ms = int(getattr(t, "mp3_offset_ms", offset_ms))
             except Exception:
                 pass
         try:
-            minimap.set_peak_envelopes(tab_env, mp3_env, offset_ms)
+            minimap.set_peak_envelopes(
+                tab_env, mp3_env, offset_ms, tab_hf=tab_hf, mp3_hf=mp3_hf
+            )
+        except TypeError:
+            try:
+                minimap.set_peak_envelopes(tab_env, mp3_env, offset_ms)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        hint = getattr(self, "_sync_peaks_missing_hint", None)
+        if callable(hint):
+            hint(bool(mp3_env is None or getattr(mp3_env, "is_empty", True)))
+        # v3.0.0: тонкая строка «пересчёт звука…» на дорожке MP3, пока ресемплер
+        # в фоне строит выровненный буфер (пики при этом не прыгают)
+        rebuilding = False
+        t = self.transport
+        if t is not None:
+            try:
+                rebuilding = bool(getattr(t, "mp3_alignment_pending", False))
+            except Exception:
+                rebuilding = False
+        rebuild_setter = getattr(minimap, "set_mp3_rebuilding", None)
+        if callable(rebuild_setter):
+            try:
+                rebuild_setter(rebuilding)
+            except Exception:
+                pass
+        # v3.0.0 (Фаза 3): счётчик/совпадение пиков в панели сдвига
+        state = getattr(self, "_sync_shift_panel_state", None)
+        if callable(state):
+            try:
+                state()
+            except Exception:
+                pass
+
+    def _sync_peaks_missing_hint(self, missing: bool) -> None:
+        """v3.0.0 (Фаза A): подсказка «MP3: пики не загружены» вместо пустой дорожки."""
+        panel = getattr(self, "sync_shift_panel", None)
+        setter = getattr(panel, "set_peaks_missing", None)
+        if not callable(setter):
+            return
+        t = self.transport
+        has_mp3 = bool(getattr(t, "mp3_available", False)) if t is not None else False
+        try:
+            setter(bool(missing and has_mp3))
         except Exception:
             pass
 
     def _update_tab_peak_envelope(self) -> None:
-        """C3.3: огибающая атак активной дорожки -> Transport и мини-карта."""
+        """C3.3: огибающая атак активной дорожки -> Transport и мини-карта.
+
+        v3.0.0 (Фаза C): вместе с общей огибающей строится ВЧ-огибающая
+        (атаки высоких нот 1–3 струны / MIDI >= 60) — опорные пики.
+        """
         t = self.transport
         if t is None:
             return
@@ -1796,6 +2433,12 @@ class MainWindow(QMainWindow):
                 self.segments, self.sample_starts, total, hop=DEFAULT_HOP
             )
             t.set_tab_peak_envelope(env)
+            hf = tab_hf_onsets_from_segments(
+                self.segments, self.sample_starts, total, hop=DEFAULT_HOP
+            )
+            setter = getattr(t, "set_tab_hf_envelope", None)
+            if callable(setter):
+                setter(hf)
         except Exception:
             pass
         self._sync_peaks_to_minimap()
@@ -1838,6 +2481,9 @@ class MainWindow(QMainWindow):
             self.warn_banner.setVisible(True)
             return
         self.mp3_offset_ms = int(offset)
+        # v3.0.0: авто-подгон уже применил сдвиг через Transport — badge/панель/
+        # мини-карта читают ОДНО значение (transport.mp3_offset_ms)
+        self._on_mp3_offset_applied(int(getattr(t, "mp3_offset_ms", offset)))
         score = float(getattr(t, "last_auto_offset_score", 0.0) or 0.0)
         tpl = self._safe_tr(
             "sync_auto_offset_result", "Сдвиг MP3: {0:+d} мс", "MP3 offset: {0:+d} ms"
@@ -1926,8 +2572,123 @@ class MainWindow(QMainWindow):
 
     # --- C3.1: крупный баннер-подсказка и зум мини-карты ---
 
+    def _sync_onboarding_start(self) -> None:
+        """v3.0.0 (Фаза 3): первый вход в sync-режим — баннер с 4 шагами и «Пропустить»."""
+        done = bool(getattr(self, "sync_onboarding_done", False))
+        skip = getattr(self, "sync_banner_skip", None)
+        if skip is not None:
+            skip.setVisible(not done)
+            skip.setText(
+                self._safe_tr("sync_onboarding_skip", "Пропустить обучение", "Skip tutorial")
+            )
+        self._sync_sync_banner()
+
+    def _on_sync_onboarding_skip(self) -> None:
+        """«Пропустить обучение» → sync_onboarding_done в settings.json."""
+        self.sync_onboarding_done = True
+        try:
+            self.storage.save_sync_onboarding_done(True)
+        except Exception:
+            pass
+        skip = getattr(self, "sync_banner_skip", None)
+        if skip is not None:
+            skip.setVisible(False)
+        self._sync_sync_banner()
+        self._update_mix_summary()
+
+    def _sync_minimap_playhead(self, now: float) -> None:
+        """v3.0.0 (Фаза 3): курсор карты и рамка окна табов (≤ 10 раз/с)."""
+        last = float(getattr(self, "_last_sync_playhead_update", 0.0) or 0.0)
+        if now - last < 0.1:
+            return
+        self._last_sync_playhead_update = float(now)
+        minimap = getattr(self, "minimap", None)
+        setter = getattr(minimap, "set_playhead_sample", None)
+        if not callable(setter):
+            return
+        t = getattr(self, "transport", None)
+        if t is None:
+            return
+        try:
+            setter(int(t.visual_sample_pos))
+        except Exception:
+            pass
+        viewport = getattr(self, "_sync_minimap_tab_viewport", None)
+        if callable(viewport):
+            try:
+                viewport()
+            except Exception:
+                pass
+
+    def _beat_to_sample_local(self, beat) -> int:
+        """v3.0.0: бит табов -> сэмпл (по beat_offsets/sample_starts активной дорожки)."""
+        try:
+            value = float(beat)
+        except (TypeError, ValueError):
+            return 0
+        starts = getattr(self, "sample_starts", None) or []
+        offsets = getattr(self, "beat_offsets", None) or []
+        segs = getattr(self, "segments", None) or []
+        if not starts or not offsets:
+            return 0
+        if value <= float(offsets[0]):
+            return int(starts[0])
+        idx = min(len(offsets) - 1, max(0, bisect.bisect_right(offsets, value) - 1))
+        s0 = int(starts[idx])
+        if (idx + 1) < len(starts):
+            s1 = int(starts[idx + 1])
+        else:
+            s1 = max(s0 + 1, int(self._tab_total_samples()))
+        b0 = float(offsets[idx])
+        if (idx + 1) < len(offsets):
+            step = float(offsets[idx + 1]) - b0
+        else:
+            seg = segs[idx] if idx < len(segs) else {}
+            step = float(seg.get("step_beats", seg.get("duration", 1.0)) or 1.0)
+        if step <= 0.0:
+            return s0
+        frac = (value - b0) / step
+        return int(round(s0 + frac * float(max(1, s1 - s0))))
+
+    def _sync_minimap_tab_viewport(self) -> None:
+        """v3.0.0: видимое окно табов (3 такта) -> рамка и курсор на мини-карте."""
+        minimap = getattr(self, "minimap", None)
+        setter = getattr(minimap, "set_tab_viewport", None)
+        st = getattr(self, "scrolltrack", None)
+        if callable(setter) and st is not None:
+            try:
+                width = max(120.0, float(st.width()))
+                ppb = max(1e-6, float(getattr(st, "px_per_beat", 100.0) or 100.0))
+                ph_x = max(0.0, float(getattr(st, "playhead_x", 220.0) or 220.0))
+                cur = float(getattr(st, "current_beat", 0.0) or 0.0)
+                start_beat = cur - ph_x / ppb
+                end_beat = cur + max(1.0, width - ph_x) / ppb
+                setter(
+                    int(self._beat_to_sample_local(start_beat)),
+                    int(self._beat_to_sample_local(end_beat)),
+                )
+            except Exception:
+                pass
+        # в паузе курсор карты — на начало текущего сегмента (при игре его ведёт транспорт)
+        t = getattr(self, "transport", None)
+        playing = bool(getattr(t, "is_playing", False)) if t is not None else False
+        if not playing:
+            starts = getattr(self, "sample_starts", None) or []
+            idx = int(getattr(self, "current_seg_idx", 0) or 0)
+            ph_setter = getattr(minimap, "set_playhead_sample", None)
+            if starts and 0 <= idx < len(starts) and callable(ph_setter):
+                try:
+                    ph_setter(int(starts[idx]))
+                except Exception:
+                    pass
+
     def _sync_sync_banner(self) -> None:
-        """Баннер-подсказка виден только в режиме редактирования синхронизации."""
+        """Баннер-подсказка виден только в режиме редактирования синхронизации.
+
+        v3.0.0 (Фаза 3): при первом включении — 4 шага обучения (кнопка
+        «Пропустить обучение» сохраняет sync_onboarding_done в settings.json),
+        после обучения — короткая подсказка про перетаскивание ряда MP3.
+        """
         banner = getattr(self, "sync_banner", None)
         if banner is None:
             return
@@ -1935,14 +2696,51 @@ class MainWindow(QMainWindow):
             banner.setVisible(False)
             return
         prefix = self._safe_tr("sync_banner_prefix", "Синхронизация", "Sync")
-        # C3.4: понятные пошаговые подсказки вместо компактной строки
-        steps = self._safe_tr(
-            "sync_steps",
-            "1. Нажмите «Авто-подгон» или совместите 1-й такт с началом музыки. "
-            "2. При расхождении темпа поставьте точку на такте и подтяните волну MP3",
-            "1. Press “Auto-fit” or align bar 1 with the music start. "
-            "2. If the tempo drifts, place a point on the bar and drag the MP3 wave",
-        )
+        done = bool(getattr(self, "sync_onboarding_done", False))
+        skip = getattr(self, "sync_banner_skip", None)
+        if skip is not None:
+            skip.setVisible(not done)
+            skip.setText(
+                self._safe_tr("sync_onboarding_skip", "Пропустить обучение", "Skip tutorial")
+            )
+        if done:
+            steps = self._safe_tr(
+                "sync_drag_hint",
+                "Тащи MP3 мышью или крути колесо, пока пики не совпадут — сдвиг "
+                "применяется сразу. «Сохранить» — записать его в файл",
+                "Drag the MP3 or use the wheel until the peaks match — the offset is "
+                "applied live. “Save” — write it to the file",
+            )
+        else:
+            parts = [
+                self._safe_tr("sync_onboarding_step1", "1. Привяжи MP3", "1. Attach an MP3"),
+                self._safe_tr(
+                    "sync_onboarding_step2",
+                    "2. Нажми «Авто-подгон» — программа сама найдёт сдвиг",
+                    "2. Press “Auto-fit” — the app finds the offset itself",
+                ),
+                self._safe_tr(
+                    "sync_onboarding_step3",
+                    "3. Проверь: если пики не совпадают — тащи MP3 мышью или крути колесо, "
+                    "пока не совпадут",
+                    "3. Check: if the peaks do not match, drag the MP3 row or use the wheel "
+                    "until they do",
+                ),
+                self._safe_tr(
+                    "sync_onboarding_step4",
+                    "4. Нажми «Сохранить» — сдвиг запишется в файл",
+                    "4. Press “Save” — the offset is written to the file",
+                ),
+            ]
+            steps = " · ".join(p for p in parts if p)
+            if not steps:
+                steps = self._safe_tr(
+                    "sync_steps",
+                    "1. Нажмите «Авто-подгон» или совместите 1-й такт с началом музыки. "
+                    "2. При расхождении темпа поставьте точку на такте и подтяните волну MP3",
+                    "1. Press “Auto-fit” or align bar 1 with the music start. "
+                    "2. If the tempo drifts, place a point on the bar and drag the MP3 wave",
+                )
         lbl = getattr(self, "sync_banner_lbl", None)
         if lbl is not None:
             lbl.setText(f"{prefix}: {steps}")
@@ -3088,6 +3886,13 @@ class MainWindow(QMainWindow):
                 else 20000
             )
             self.transport.preview_segment_notes(s0, dur)
+        # v3.0.0: курсор и рамка видимого окна табов на мини-карте — синхронно с табами
+        viewport = getattr(self, "_sync_minimap_tab_viewport", None)
+        if callable(viewport):
+            try:
+                viewport()
+            except Exception:
+                pass
         self._update_guitar_hud_idle()
 
     def _jump_to_segment(self, idx: int) -> None:
@@ -3482,6 +4287,10 @@ class MainWindow(QMainWindow):
             )
             if self.pos_lbl.text() != pos_txt:
                 self.pos_lbl.setText(pos_txt)
+
+        # v3.0.0 (Фаза 3): метка текущей позиции на дорожках пиков Tab/MP3
+        if getattr(self, "sync_edit_mode", False):
+            self._sync_minimap_playhead(now)
 
         self._advance_frame_and_perf(now)
 
