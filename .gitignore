@@ -1,4 +1,4 @@
-# Python
+﻿# Python
 .venv/
 __pycache__/
 *.pyc
@@ -55,6 +55,11 @@ dist/
 build/
 *.spec
 *.exe
+# v3.0.0: бинарники rubberband (CLI + DLL) едут в репозиторий вместе со .spec:
+# без librubberband-3.dll и остальных DLL из resources/bin/ rubberband.exe не запустится.
+!resources/bin/
+!resources/bin/*.exe
+!resources/bin/*.dll
 *.pkg
 .vscode/
 
@@ -101,3 +106,7 @@ ROADMAP.md
 storage/tab_mp3.json
 storage/tab_mp3.json.bak
 storage/*.json.tmp
+
+# v3.0.0: docs/ (аудит, планы, архитектурные лимиты) — ЛИЧНОЕ, не в публичный репозиторий
+docs/
+
