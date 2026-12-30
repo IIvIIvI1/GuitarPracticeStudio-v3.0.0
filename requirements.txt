@@ -14,8 +14,19 @@ tinysoundfont>=0.1.0
 # микрофон) через sounddevice (уже выше), ресемплинг — core/time_stretch.py.
 # E2 (Feedback Mode): по решению пользователя — ВАРИАНТ B, librosa
 # (librosa.yin / onset_strength / chroma_cqt / sequence.dtw). librosa идёт
-# ТОЛЬКО в pro-профиль (requirements-pro.txt), в light-профиль НЕ входит
-# и в этом базовом файле её нет.
+# в релизный pro-профиль (.exe) и лежит в requirements-pro.txt (для запуска
+# из исходников); в этом базовом файле её нет — без librosa Feedback Mode
+# честно сообщает «недоступно» и программа работает как раньше.
+#
+# v3.0.0: релиз — ОДИН профиль pro (numba + scipy + librosa + pyrubberband
+# + вложенный rubberband.exe). Light-профиль убран из релиза и остался только
+# опцией для разработки (GPS_BUILD_PROFILE=light).
+#
+# pyrubberband (строка выше) — ОСНОВНОЙ движок замедления петель, включён по
+# умолчанию. Для работы нужен бинарник rubberband(.exe): в .exe он вложен
+# через GuitarPracticeStudio.spec; при запуске из исходников положите его в
+# resources/bin/rubberband.exe или в PATH. Нет бинарника — тихий fallback на
+# audiotsm WSOLA. Отключить движок: GPS_RUBBERBAND=0.
 #
 # scipy в core/time_stretch.resample_linear — ОПЦИЯ (по умолчанию выкл.:
 # GPS_SCIPY_LINEAR=1 или set_scipy_linear_enabled(True)); в resample_to_rate

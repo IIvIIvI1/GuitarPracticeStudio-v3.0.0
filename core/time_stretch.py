@@ -30,14 +30,13 @@ SCIPY_LINEAR_ENABLED = str(os.environ.get("GPS_SCIPY_LINEAR", "")).strip().lower
     "on",
 )
 
-# --- v3.0.0 (приоритет 3): pyrubberband как опция WSOLA (fallback — audiotsm) --
-# Включается переменной окружения GPS_RUBBERBAND=1 или set_rubberband_enabled(True).
-RUBBERBAND_ENABLED = str(os.environ.get("GPS_RUBBERBAND", "")).strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
+# --- v3.0.0: pyrubberband — ОСНОВНОЙ движок time-stretch, включён по умолчанию --
+# Решение пользователя: качество замедления важнее размера, поэтому rubberband.exe
+# кладётся в комплект (.spec -> корень сборки), а pyrubberband работает сразу.
+# Отключить: GPS_RUBBERBAND=0 или set_rubberband_enabled(False) -> audiotsm WSOLA.
+# Нет бинарника/пакета или он упал -> тихий fallback на audiotsm WSOLA (как раньше).
+_RB_ENV = str(os.environ.get("GPS_RUBBERBAND", "1")).strip().lower()
+RUBBERBAND_ENABLED = _RB_ENV not in ("0", "false", "no", "off")
 _RUBBERBAND_STRETCH = None
 _RUBBERBAND_PROBED = False
 
@@ -86,8 +85,29 @@ def _get_scipy_resample_poly():
     return _SCIPY_RESAMPLE_POLY
 
 
+def _rubberband_bundled_dirs() -> list[str]:
+    """Папки, где может лежать вложенный rubberband.exe (в т.ч. внутри .exe-сборки)."""
+    import sys
+
+    dirs: list[str] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.append(str(meipass))  # PyInstaller распаковывает бинарники сюда
+    if getattr(sys, "frozen", False):
+        dirs.append(os.path.dirname(os.path.abspath(sys.executable)))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    dirs.append(os.path.join(root, "resources", "bin"))
+    dirs.append(root)
+    return dirs
+
+
 def rubberband_cli_available() -> bool:
-    """Есть ли бинарник rubberband в PATH (pyrubberband вызывает его через subprocess)."""
+    """Есть ли бинарник rubberband: в PATH или вложенный рядом с программой.
+
+    pyrubberband вызывает CLI через subprocess, поэтому без бинарника движок не
+    запустится. Найденную вложенную папку добавляем в PATH, чтобы subprocess
+    внутри pyrubberband нашёл его по имени.
+    """
     try:
         import shutil
 
@@ -97,7 +117,20 @@ def rubberband_cli_available() -> bool:
             bin_name = str(getattr(mod, "__RUBBERBAND_UTIL", bin_name) or bin_name)
         except Exception:
             pass
-        return shutil.which(bin_name) is not None
+        if shutil.which(bin_name) is not None:
+            return True
+        names = [bin_name]
+        if not bin_name.lower().endswith(".exe"):
+            names.append(bin_name + ".exe")
+        for folder in _rubberband_bundled_dirs():
+            for name in names:
+                cand = os.path.join(folder, name)
+                if os.path.isfile(cand):
+                    path_env = os.environ.get("PATH", "")
+                    if folder not in path_env.split(os.pathsep):
+                        os.environ["PATH"] = folder + os.pathsep + path_env
+                    return True
+        return False
     except Exception:
         return False
 

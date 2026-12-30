@@ -519,6 +519,13 @@ class MainWindow(QMainWindow):
         self.metro_vol_val: int = 70
         self.preroll_enabled: bool = True
         self.zoom_pct: int = 100
+        # v3.0.0: горизонтальный зум табов — сколько тактов на всю ширину дорожки
+        # (3.0 = как раньше; 1.0 = «один такт на весь экран» для плотного соло)
+        self.tab_zoom_bars: float = 3.0
+        try:
+            self.tab_zoom_bars = float(self.storage.load_tab_zoom_bars())
+        except Exception:
+            self.tab_zoom_bars = 3.0
         self.loop_active: bool = False
         self.loop_m_start: int = 0
         self.loop_m_end: int = 3
@@ -861,6 +868,14 @@ class MainWindow(QMainWindow):
         self.btn_auto_zoom.clicked.connect(self._on_auto_zoom)
         zgl.addWidget(self.btn_auto_zoom)
 
+        # v3.0.0: пресет «1 такт на весь экран» (плотное соло читается)
+        self.btn_tab_fit_bar = QPushButton()
+        self.btn_tab_fit_bar.setFocusPolicy(Qt.NoFocus)
+        self.btn_tab_fit_bar.setCheckable(True)
+        self.btn_tab_fit_bar.setFixedHeight(22)
+        self.btn_tab_fit_bar.clicked.connect(self._on_tab_fit_bar_clicked)
+        zgl.addWidget(self.btn_tab_fit_bar)
+
         hl.addWidget(zoom_group)
         # v3.0.0 (Фаза 2): ссылка для «режима новичка» (скрыть пилюлю зума)
         self.zoom_group = zoom_group
@@ -1002,6 +1017,13 @@ class MainWindow(QMainWindow):
         self.scrolltrack_b.seekBeat.connect(self._on_scrolltrack_b_seek)
         self.scrolltrack_b.noteContextMenuRequested.connect(self._on_scrolltrack_b_note_context_menu)
         self.track_splitter.addWidget(self.scrolltrack_b)
+
+        # v3.0.0: применить сохранённый горизонтальный зум табов (settings.json → tab_zoom_bars)
+        try:
+            self.scrolltrack.set_visible_bars(self.tab_zoom_bars)
+            self.scrolltrack_b.set_visible_bars(self.tab_zoom_bars)
+        except Exception:
+            pass
 
         self.track_splitter.setStretchFactor(0, 3)
         self.track_splitter.setStretchFactor(1, 2)
@@ -1317,6 +1339,16 @@ class MainWindow(QMainWindow):
         self.btn_auto_zoom.setToolTip(
             "Авто-масштаб (впереди 3 такта)" if L == "ru" else "Auto zoom (3 bars ahead)"
         )
+        # v3.0.0: пресет «1 такт на весь экран» (горизонтальный зум табов)
+        self.btn_tab_fit_bar.setText(self._safe_tr("tab_zoom_fit_bar_short", "1 такт", "1 bar"))
+        self.btn_tab_fit_bar.setToolTip(
+            self._safe_tr(
+                "tab_zoom_fit_bar_hint",
+                "Растянуть один такт на всю ширину — плотное соло читается",
+                "Stretch one bar across the whole width — dense solos stay readable",
+            )
+        )
+        self._sync_tab_zoom_controls()
 
         if self.guitar_mode:
             if self.current_exercise and self.current_exercise.note:
@@ -3110,16 +3142,101 @@ class MainWindow(QMainWindow):
         self.zoom_pct = max(30, min(125, self.zoom_pct + delta))
         self.scrolltrack.set_zoom(self.zoom_pct / 100.0)
         self.scrolltrack_b.set_zoom(self.zoom_pct / 100.0)
+        self._sync_tab_zoom_controls()
 
     def _on_auto_zoom(self) -> None:
         self.scrolltrack.set_auto_zoom_enabled(True)
         self.scrolltrack_b.set_auto_zoom_enabled(True)
         self.scrolltrack_b.set_auto_zoom_seconds(getattr(self.scrolltrack, "_auto_zoom_seconds", 5.0))
         self.zoom_pct = int(round(self.scrolltrack.zoom_factor * 100))
+        self._sync_tab_zoom_controls()
         if self.lang == "ru":
             self.pos_lbl.setText(f"Авто-масштаб ({self.zoom_pct}%)")
         else:
             self.pos_lbl.setText(f"Auto zoom ({self.zoom_pct}%)")
+
+    # --- v3.0.0: горизонтальный зум табов (3 / 2 / 1.5 / 1 / 0.5 / 0.25 такта) ---
+
+    def _set_tab_zoom_bars(self, bars: float, save: bool = True) -> None:
+        """Сколько тактов помещается на всю ширину дорожки табов.
+
+        Пресет «1 такт на весь экран» растягивает один такт (например, соло —
+        такт 57) на всю ширину: ноты раздвигаются, флажки техник не налезают.
+        Выбор сохраняется в settings.json (аддитивный ключ tab_zoom_bars).
+        Playhead остаётся привязан к времени — привязка не ломается.
+        """
+        try:
+            value = float(bars)
+        except (TypeError, ValueError):
+            value = 3.0
+        value = max(0.25, min(3.0, value))
+        value = round(value * 4.0) / 4.0
+        self.tab_zoom_bars = value
+        for st in (getattr(self, "scrolltrack", None), getattr(self, "scrolltrack_b", None)):
+            if st is None:
+                continue
+            try:
+                st.set_visible_bars(value)
+            except Exception:
+                pass
+        self.zoom_pct = int(round(float(getattr(self.scrolltrack, "zoom_factor", 1.0)) * 100))
+        if save:
+            try:
+                self.storage.save_tab_zoom_bars(value)
+            except Exception:
+                pass
+        self._sync_tab_zoom_controls()
+        self._update_tab_zoom_status()
+        # рамка видимого окна табов на мини-карте подстраивается под новый зум
+        viewport = getattr(self, "_sync_minimap_tab_viewport", None)
+        if callable(viewport):
+            try:
+                viewport()
+            except Exception:
+                pass
+
+    def _sync_tab_zoom_controls(self) -> None:
+        """Кнопка «1 такт» нажата, только когда включён авто-режим и выбран 1 такт."""
+        btn = getattr(self, "btn_tab_fit_bar", None)
+        if btn is None:
+            return
+        st = getattr(self, "scrolltrack", None)
+        auto = bool(getattr(st, "_auto_zoom_enabled", True))
+        checked = auto and abs(float(getattr(self, "tab_zoom_bars", 3.0)) - 1.0) < 0.01
+        btn.blockSignals(True)
+        try:
+            btn.setChecked(bool(checked))
+        finally:
+            btn.blockSignals(False)
+
+    def _on_tab_fit_bar_clicked(self, _checked: bool = False) -> None:
+        """Кнопка «1 такт»: растянуть такт на всю ширину; повторный клик — назад к 3 тактам."""
+        if abs(float(getattr(self, "tab_zoom_bars", 3.0)) - 1.0) < 0.01:
+            self._set_tab_zoom_bars(3.0)
+        else:
+            self._set_tab_zoom_bars(1.0)
+
+    def _update_tab_zoom_status(self) -> None:
+        """Короткая подпись в статус-баре: «Зум табов: 1 такт на весь экран»."""
+        bars = float(getattr(self, "tab_zoom_bars", 3.0))
+        if bars >= 2.99:
+            text = self._safe_tr("tab_zoom_3bars", "3 такта", "3 bars")
+        elif abs(bars - 2.0) < 0.01:
+            text = self._safe_tr("tab_zoom_2bars", "2 такта", "2 bars")
+        elif abs(bars - 1.5) < 0.01:
+            text = self._safe_tr("tab_zoom_1_5bars", "1.5 такта", "1.5 bars")
+        elif abs(bars - 1.0) < 0.01:
+            text = self._safe_tr("tab_zoom_fit_bar", "1 такт на весь экран", "1 bar on full width")
+        else:
+            text = self._safe_tr("tab_zoom_halfbar", "0.5 такта", "0.5 bar")
+        tpl = self._safe_tr("tab_zoom_done", "Зум табов: {0}", "Tab zoom: {0}")
+        lbl = getattr(self, "pos_lbl", None)
+        if lbl is None:
+            return
+        try:
+            lbl.setText(tpl.format(text))
+        except Exception:
+            pass
 
     # --- Проверка банка ---
 

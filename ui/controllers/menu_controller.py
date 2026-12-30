@@ -148,6 +148,38 @@ class MenuController:
                 z_group.addAction(act)
                 act.triggered.connect(lambda _=False, l=lvl: win._on_zoom_bar_changed(int(l)))
 
+            # v3.0.0: горизонтальный зум табов (3 / 2 / 1 / 0.5 такта на всю ширину)
+            tabs_zoom = view.addMenu(
+                win._safe_tr("tab_zoom_label", "Зум табов", "Tab zoom")
+            )
+            t_group = QActionGroup(tabs_zoom)
+            t_group.setExclusive(True)
+            try:
+                cur_bars = float(getattr(win, "tab_zoom_bars", 3.0))
+            except Exception:
+                cur_bars = 3.0
+            for bars, key, ru, en in (
+                (3.0, "tab_zoom_3bars", "3 такта", "3 bars"),
+                (2.0, "tab_zoom_2bars", "2 такта", "2 bars"),
+                (1.0, "tab_zoom_fit_bar", "1 такт на весь экран", "1 bar on full width"),
+                (0.5, "tab_zoom_halfbar", "0.5 такта", "0.5 bar"),
+            ):
+                act = tabs_zoom.addAction(win._safe_tr(key, ru, en))
+                act.setCheckable(True)
+                act.setChecked(abs(cur_bars - bars) < 0.01)
+                if abs(bars - 1.0) < 0.01:
+                    act.setToolTip(
+                        win._safe_tr(
+                            "tab_zoom_1bar_hint",
+                            "Один такт целиком: ноты раздвинуты, флажки техник не налезают",
+                            "One full bar: notes spread out, technique badges never overlap",
+                        )
+                    )
+                t_group.addAction(act)
+                act.triggered.connect(
+                    lambda _=False, b=bars: win._set_tab_zoom_bars(float(b))
+                )
+
             a_scroll = view.addAction(
                 win._safe_tr("view_minimap_scroll", "Скроллбар мини-карты", "Minimap scrollbar")
             )

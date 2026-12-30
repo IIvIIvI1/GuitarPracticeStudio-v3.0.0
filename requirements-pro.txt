@@ -1,13 +1,13 @@
-# Pro-профиль сборки (GPS_BUILD_PROFILE=pro) — ДОПОЛНИТЕЛЬНЫЕ зависимости,
-# которых НЕТ в базовых requirements.txt и НЕ в light-профиле.
+# Pro-профиль — ДОПОЛНИТЕЛЬНЫЕ зависимости для запуска из исходников
+# (в собранном релизном .exe они уже внутри).
 #
 # Решение пользователя по E2 (Feedback Mode): вариант B — используем librosa
-# (YIN / onset / chroma / DTW проверенными функциями). Книгa идёт ТОЛЬКО в
-# pro-профиль (основной релиз); light-профиль остаётся без librosa (для тех,
-# кому важен размер). Зависимости: librosa -> scikit-learn, joblib, soxr,
-# pooch, audioread, lazy_loader, msgpack (ставятся автоматически).
+# (YIN / onset / chroma / DTW проверенными функциями). librosa входит в
+# единственный релизный профиль pro; light-профиль убран из релиза и остался
+# только опцией для разработки (GPS_BUILD_PROFILE=light, без librosa/numba).
+# Зависимости: librosa -> scikit-learn, joblib, soxr, pooch, audioread,
+# lazy_loader, msgpack (ставятся автоматически).
 #
-# ВАЖНО: pro-сборка собирается с GPS_BUILD_PROFILE=pro (или без переменной),
-# light — GPS_BUILD_PROFILE=light (в spec librosa/sklearn исключены).
+# ВАЖНО: релизная сборка — GPS_BUILD_PROFILE=pro или без переменной (по умолчанию).
 librosa>=0.11
 

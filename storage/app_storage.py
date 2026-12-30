@@ -452,6 +452,45 @@ class AppStorage:
         except OSError:
             pass
 
+    # --- v3.0.0: горизонтальный зум табов (аддитивный ключ tab_zoom_bars) ---
+
+    def load_tab_zoom_bars(self) -> float:
+        """Сколько тактов помещается на всю ширину дорожки табов (0.25..3.0).
+
+        Ключ tab_zoom_bars аддитивный: schema_version и остальные ключи не меняются.
+        По умолчанию 3.0 — как было до появления зума.
+        """
+        if not os.path.isfile(self.settings_path):
+            return 3.0
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            value = float(data.get("tab_zoom_bars", 3.0))
+        except (OSError, ValueError, TypeError):
+            return 3.0
+        value = max(0.25, min(3.0, value))
+        return round(value * 4.0) / 4.0
+
+    def save_tab_zoom_bars(self, bars: float) -> None:
+        """Сохраняет только ключ tab_zoom_bars, не затирая остальные настройки."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        try:
+            value = max(0.25, min(3.0, float(bars)))
+        except (TypeError, ValueError):
+            value = 3.0
+        data["tab_zoom_bars"] = round(value * 4.0) / 4.0
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
     def install_user_bank(self, source_sf2_path: str) -> str:
         src = os.path.abspath(source_sf2_path)
         dst = os.path.abspath(self.user_bank_path)

@@ -37,11 +37,29 @@ class ScrollTrackWidget(QWidget):
     PH_GLOW_HALF_W = 22.0
     # C3.1: ровно 3 такта на всю ширину дорожки (+33% к прежним 4 тактам)
     VISIBLE_BARS = 3.0
+    # v3.0.0: горизонтальный зум табов — «сколько тактов на всю ширину дорожки».
+    # 3.0 — как раньше; 1.0 — «один такт на весь экран» (плотное соло читается).
+    VISIBLE_BARS_CHOICES = (3.0, 2.0, 1.5, 1.0, 0.5, 0.25)
+    MIN_VISIBLE_BARS = 0.25
+    MAX_VISIBLE_BARS = 3.0
+    ZOOM_FACTOR_MIN = 0.05
+    ZOOM_FACTOR_MAX = 32.0
     # C3.1: компактные скруглённые капсулы нот
     CAPSULE_H = 30.0
     CAPSULE_R = 6.0
     CAPSULE_W_WIDE = 34.0
     CAPSULE_W_NARROW = 26.0
+    # v3.0.0: авто-сужение капсул при плотной сетке (16-е/32-е в соло).
+    # Если зазор до следующей ноты меньше ширины капсулы, капсула сужается
+    # до CAPSULE_MIN_W (оставляя CAPSULE_GAP_PAD px просвета) и берёт мелкий шрифт.
+    CAPSULE_MIN_W = 13.0
+    CAPSULE_GAP_PAD = 3.0
+    # v3.0.0: флажки техник (H S P) не должны налезать на ноты.
+    # Порог «ноты раздвинуты»: 160 px на долю (16-я = 40 px, флажку 14 px хватает).
+    # При меньшем масштабе флажок показывается только у активной ноты и ПОД капсулой.
+    TECH_BADGE_MIN_PPB = 160.0
+    TECH_BADGE_SIZE = 14.0
+    TECH_BADGE_DENSE_SIZE = 12.0
     # C3.2: локальный ореол активной ноты (полуширина в px, не на всю дорожку)
     STR_GLOW_HALF = 28.0
 
@@ -54,6 +72,8 @@ class ScrollTrackWidget(QWidget):
 
         self.zoom_factor = 1.0
         self.px_per_beat = self.BASE_PX_PER_BEAT
+        # v3.0.0: горизонтальный зум табов (3.0 = как раньше — 3 такта на ширину)
+        self._visible_bars: float = float(self.VISIBLE_BARS)
         self.beats_per_bar = 4.0
         self.bpm = 120
         self.tab_mode = True
@@ -69,6 +89,8 @@ class ScrollTrackWidget(QWidget):
 
         self._items: list = []
         self._item_offsets: list[float] = []
+        # v3.0.0: зазор до следующей ноты в долях (для авто-сужения капсул)
+        self._item_gaps: list[float] = []
         self._hover_hit: tuple[float, int, int] | None = None
         self._selected_note: tuple[float, int, int] | None = None
 
@@ -80,7 +102,10 @@ class ScrollTrackWidget(QWidget):
         self._font_ruler = QFont("Segoe UI", 10, QFont.Bold)
         self._font_string = QFont("Segoe UI", 11, QFont.Bold)
         self._font_tab = QFont("Consolas", 19, QFont.Bold)
+        # v3.0.0: мелкий шрифт нот для узких (плотных) капсул и мелкий шрифт флажка
+        self._font_tab_small = QFont("Consolas", 13, QFont.Bold)
         self._font_tech = QFont("Segoe UI", 8, QFont.Bold)
+        self._font_tech_small = QFont("Segoe UI", 7, QFont.Bold)
 
         self._qcolors = [QColor(c) for c in STRING_COLORS]
         # C3.2: цвет струны у хвоста только у активных нот; прошедшие — нейтральные,
@@ -133,6 +158,8 @@ class ScrollTrackWidget(QWidget):
         self._pen_act_border = QPen(QColor("#f5eee6"), 2.0)
         self._pen_hover_border = QPen(self._c_hover_border, 2.0)
         self._pen_sel_border = QPen(self._c_sel_border, 3.0)
+        # v3.0.0: перо текста флажков техник (0 конструкторов QPen в paintEvent)
+        self._pen_tech_text = QPen(self._c_tech_text)
 
         # --- C3.1/C3.2: кэш капсул нот и подсветки активной струны (только чтение в paintEvent) ---
         self._pen_loop_edge = QPen(self._c_loop_edge, 1.5)
@@ -205,6 +232,47 @@ class ScrollTrackWidget(QWidget):
         self.px_per_beat = self.BASE_PX_PER_BEAT * self.zoom_factor
         self.update()
 
+    @property
+    def visible_bars(self) -> float:
+        """v3.0.0: сколько тактов помещается на всю ширину дорожки (3.0 = как раньше)."""
+        return float(self._visible_bars)
+
+    def _clamp_visible_bars(self, bars) -> float:
+        try:
+            value = float(bars)
+        except (TypeError, ValueError):
+            value = float(self.VISIBLE_BARS)
+        value = max(self.MIN_VISIBLE_BARS, min(self.MAX_VISIBLE_BARS, value))
+        # шаг 0.25 такта: 3.0 / 2.0 / 1.5 / 1.0 / 0.75 / 0.5 / 0.25
+        return round(value * 4.0) / 4.0
+
+    def _apply_zoom_for_bars(self, bars: float) -> None:
+        """v3.0.0: пересчёт px_per_beat — на ширину дорожки приходится ровно `bars` тактов."""
+        w = max(560.0, float(self.width()))
+        bpb = max(1.0, float(self.beats_per_bar))
+        bars_v = max(self.MIN_VISIBLE_BARS, min(self.MAX_VISIBLE_BARS, float(bars)))
+        px_needed = max(1.0, (w - 56.0)) / (bars_v * bpb)
+        factor = px_needed / self.BASE_PX_PER_BEAT
+        self.zoom_factor = max(self.ZOOM_FACTOR_MIN, min(self.ZOOM_FACTOR_MAX, float(factor)))
+        self.px_per_beat = self.BASE_PX_PER_BEAT * self.zoom_factor
+
+    def set_visible_bars(self, bars: float) -> float:
+        """v3.0.0: горизонтальный зум табов — сколько тактов на всю ширину дорожки.
+
+        3 / 2 / 1.5 / 1 / 0.5 / 0.25. Геометрия (капсулы, сетка тактов, playhead,
+        dirty rect) пересчитывается целиком; авто-масштаб остаётся включённым, поэтому
+        при resize такты заново подгоняются под новую ширину. Playhead привязан к
+        времени (x = playhead_x + (beat - elapsed) * px_per_beat) — привязка не ломается.
+        Возвращает фактически применённое значение.
+        """
+        value = self._clamp_visible_bars(bars)
+        self._visible_bars = value
+        self._auto_zoom_enabled = True
+        self._apply_zoom_for_bars(value)
+        self._active_strings = self._compute_active_strings(self.current_beat)
+        self.repaint()
+        return value
+
     def set_auto_zoom_enabled(self, enabled: bool) -> None:
         self._auto_zoom_enabled = bool(enabled)
         if self._auto_zoom_enabled:
@@ -213,13 +281,8 @@ class ScrollTrackWidget(QWidget):
     def _recompute_auto_zoom(self) -> None:
         if not self._auto_zoom_enabled:
             return
-        # C3.1: ровно 3 такта на всю ширину дорожки (от x=56 до правого края)
-        w = max(560.0, float(self.width()))
-        bpb = max(1.0, float(self.beats_per_bar))
-        px_needed = max(1.0, (w - 56.0)) / (self.VISIBLE_BARS * bpb)
-        factor = px_needed / self.BASE_PX_PER_BEAT
-        self.zoom_factor = max(0.30, min(1.25, float(factor)))
-        self.px_per_beat = self.BASE_PX_PER_BEAT * self.zoom_factor
+        # v3.0.0: ровно self._visible_bars тактов на всю ширину дорожки (от x=56)
+        self._apply_zoom_for_bars(self._visible_bars)
         self.update()
 
     def set_auto_zoom_seconds(self, seconds: float) -> None:
@@ -257,6 +320,15 @@ class ScrollTrackWidget(QWidget):
     def set_window(self, items: list) -> None:
         self._items = list(items or [])
         self._item_offsets = [float(it[0]) for it in self._items]
+        # v3.0.0: зазор до следующей ноты (в долях) — по нему сужаются капсулы
+        offsets = self._item_offsets
+        gaps: list[float] = []
+        for i in range(len(offsets)):
+            if i + 1 < len(offsets):
+                gaps.append(max(0.0, offsets[i + 1] - offsets[i]))
+            else:
+                gaps.append(0.0)
+        self._item_gaps = gaps
         self._max_item_dur = max((float(it[2]) for it in self._items), default=0.0)
         self._prev_active_strings = ()
         self._active_strings = self._compute_active_strings(self.current_beat)
@@ -289,10 +361,19 @@ class ScrollTrackWidget(QWidget):
         y1 = int(max(ys) + 8.0)
         return QRect(0, y0, int(self.width()), max(1, y1 - y0))
 
-    def _capsule_rect(self, x: float, y: float, fret: int) -> QRectF:
-        """C3.1: геометрия капсулы ноты (общая для отрисовки и hit-test)."""
+    def _capsule_rect(self, x: float, y: float, fret: int, gap_beats: float | None = None) -> QRectF:
+        """C3.1: геометрия капсулы ноты (общая для отрисовки и hit-test).
+
+        v3.0.0: gap_beats — расстояние до следующей ноты в долях. Если ноты стоят
+        плотнее ширины капсулы (16-е/32-е в соло), капсула сужается (до CAPSULE_MIN_W),
+        чтобы капсулы не налезали друг на друга. gap_beats=None — полная ширина.
+        """
         is_drum_note = 27 <= fret <= 87
         bw = self.CAPSULE_W_WIDE if (fret >= 10 and not is_drum_note) else self.CAPSULE_W_NARROW
+        if gap_beats:
+            gap_px = float(gap_beats) * float(self.px_per_beat)
+            if gap_px > 0.0:
+                bw = min(bw, max(self.CAPSULE_MIN_W, gap_px - self.CAPSULE_GAP_PAD))
         return QRectF(x - bw * 0.5, y - self.CAPSULE_H * 0.5, bw, self.CAPSULE_H)
 
     def set_position(self, target_beat: float, bpm: int, snap: bool = False) -> None:
@@ -466,7 +547,8 @@ class ScrollTrackWidget(QWidget):
                 if not (1 <= st <= self._string_rows):
                     continue
                 y = self._string_y(st - 1)
-                rect = self._capsule_rect(x, y, int(fr))
+                gap_beats = self._item_gaps[i] if i < len(self._item_gaps) else None
+                rect = self._capsule_rect(x, y, int(fr), gap_beats)
                 if rect.contains(pos):
                     return (float(offset), int(st), int(fr))
         return None
@@ -634,11 +716,20 @@ class ScrollTrackWidget(QWidget):
                 p.drawLine(QPointF(54.0, y), QPointF(w - 2.0, y))
 
         p.setFont(self._font_tab)
-        for item in visible_items:
+        # v3.0.0: флажки техник (H S P) не налезают на ноты — при плотной сетке
+        # (3 такта, ppb < TECH_BADGE_MIN_PPB) показываем только у активной ноты и ПОД капсулой.
+        show_tech = ppb >= self.TECH_BADGE_MIN_PPB
+        for vi, item in enumerate(visible_items):
+            idx = i_start + vi
             offset, pos, dur = item[0], item[1], item[2]
             tech_map = item[3] if len(item) > 3 and isinstance(item[3], dict) else {}
             if not pos:
                 continue
+            # v3.0.0: зазор до следующей ноты → авто-сужение капсул и мелкий шрифт
+            gap_beats = self._item_gaps[idx] if idx < len(self._item_gaps) else 0.0
+            gap_px = float(gap_beats) * ppb if gap_beats else 0.0
+            item_font = self._font_tab_small if 0.0 < gap_px < self.CAPSULE_W_NARROW else self._font_tab
+            p.setFont(item_font)
             x = ph_x + (offset - elapsed) * ppb
             tail_end = x + max(0.0, dur * ppb - 10.0)
             active = offset <= elapsed < (offset + dur)
@@ -668,7 +759,7 @@ class ScrollTrackWidget(QWidget):
                     continue
                 y = string_ys[st - 1]
                 ci = (st - 1) % len(self._qcolors)
-                rect = self._capsule_rect(x, y, int(fr))
+                rect = self._capsule_rect(x, y, int(fr), gap_beats if gap_beats > 0.0 else None)
                 if active:
                     # C3.2: мягкий локальный ореол из кэша (56×12 px) вместо внешней рамки
                     p.save()
@@ -750,13 +841,32 @@ class ScrollTrackWidget(QWidget):
 
                 tech_key = tech_map.get(f"{st}:{fr}", "")
                 badge_txt = _TECH_BADGE.get(tech_key, "")
-                if badge_txt:
-                    badge_rect = QRectF(rect.right() - 12.0, rect.top() - 10.0, 14.0, 14.0)
+                if badge_txt and (show_tech or active):
+                    if show_tech:
+                        # ноты раздвинуты (зум 1–2 такта): флажок над капсулой, соседи далеко
+                        badge_rect = QRectF(
+                            rect.right() - 12.0,
+                            rect.top() - 10.0,
+                            self.TECH_BADGE_SIZE,
+                            self.TECH_BADGE_SIZE,
+                        )
+                        badge_font = self._font_tech
+                    else:
+                        # плотная сетка: только у активной ноты, ПОД капсулой — не налезает
+                        # ни на свою цифру, ни на ноты соседних струн
+                        badge_size = self.TECH_BADGE_DENSE_SIZE
+                        badge_rect = QRectF(
+                            rect.center().x() - badge_size * 0.5,
+                            rect.bottom() - 2.0,
+                            badge_size,
+                            badge_size,
+                        )
+                        badge_font = self._font_tech_small
                     p.fillRect(badge_rect, self._c_tech_badge)
-                    p.setFont(self._font_tech)
-                    p.setPen(self._c_tech_text)
+                    p.setFont(badge_font)
+                    p.setPen(self._pen_tech_text)
                     p.drawText(badge_rect, Qt.AlignCenter, badge_txt)
-                    p.setFont(self._font_tab)
+                    p.setFont(item_font)
 
         p.fillRect(
             QRectF(ph_x - 1.5, 1.0, 3.0, h - 2.0),

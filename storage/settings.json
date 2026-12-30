@@ -17,5 +17,6 @@
   "mp3_balance": 50,
   "ui_beginner_mode": false,
   "schema_version": 1,
-  "sync_onboarding_done": false
+  "sync_onboarding_done": false,
+  "tab_zoom_bars": 3.0
 }
