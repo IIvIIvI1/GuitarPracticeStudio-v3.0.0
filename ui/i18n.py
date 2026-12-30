@@ -212,6 +212,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "tab_zoom_fit_bar_hint": "Растянуть один такт на всю ширину — плотное соло читается",
         "tab_zoom_1bar_hint": "Один такт целиком: ноты раздвинуты, флажки техник не налезают",
         "tab_zoom_done": "Зум табов: {0}",
+        # D3 (v3.0.0): карточка аккорда и тональности
+        "chord_none": "Нет аккорда",
+        "chord_key": "Тональность",
+        "chord_tip": "Текущий аккорд табулатуры и его аппликация (учитывает транспонирование)",
     },
     "en": {
         "lang_btn": "🇬🇧 EN",
@@ -421,6 +425,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "tab_zoom_fit_bar_hint": "Stretch one bar across the whole width — dense solos stay readable",
         "tab_zoom_1bar_hint": "One full bar: notes spread out, technique badges never overlap",
         "tab_zoom_done": "Tab zoom: {0}",
+        # D3 (v3.0.0): chord and key card
+        "chord_none": "No chord",
+        "chord_key": "Key",
+        "chord_tip": "Current tab chord and its fingering (follows transposition)",
     },
 }
 

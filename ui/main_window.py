@@ -32,6 +32,7 @@ from core.feedback_mode import FeedbackAnalyzer, expected_from_song, warmup_asyn
 from core.wait_guard import WaitGuard
 from core.builtin_demos import DEMO_CATALOG, create_builtin_demo_handle
 from core.count_in import clamp_count_in_bars, pulse_glyph
+from core.chord_analyzer import analyze_song, chord_at, shape_from_change
 from core.gp_importer import LazySongHandle, open_gp_file
 from core.models import Exercise, LoopRegion
 from core.peak_envelope import (
@@ -63,6 +64,7 @@ from ui.widgets.minimap_zoom_bar import MinimapZoomBar
 from ui.widgets.mixer_widget import MixerWidget
 from ui.widgets.mp3_controls_widget import MP3_FILTER
 from ui.widgets.feedback_scale_widget import FeedbackScaleWidget
+from ui.widgets.chord_diagram_widget import ChordDiagramWidget
 from ui.widgets.scroll_track_widget import ScrollTrackWidget
 from ui.widgets.sync_shift_panel import SyncShiftPanel, badge_state
 
@@ -471,6 +473,13 @@ class MainWindow(QMainWindow):
         self._last_sync_point_index: int = -1
         # C3: транспонирование ±6 полутонов (только звук, Song и табы не меняются)
         self.pitch_semitones: int = 0
+        # D3 (v3.0.0): аккорды/тональность активной дорожки (пересчёт при смене строя и дорожки)
+        self._chord_changes: list = []
+        self._chord_starts: list = []
+        self._chord_key_label: str = ""
+        self._chord_tuning: tuple = ()
+        self._chord_capo: int = 0
+        self._chord_shown: tuple = ("", ())
         # v3.0.0 (Фаза 2): «режим новичка» — скрывает всё лишнее, сохраняется в settings.json
         self.beginner_mode: bool = False
         try:
@@ -1034,7 +1043,15 @@ class MainWindow(QMainWindow):
         self.fretboard = create_fretboard()
         self.fretboard.noteClicked.connect(self._on_fret_preview_click)
         self.fretboard.animationRequested.connect(self._ensure_anim_ticker)
-        main_lay.addWidget(self.fretboard)
+        # D3: карточка аккорда (название + аппликация + тональность) слева от грифа
+        self.chord_diagram = ChordDiagramWidget()
+        self.chord_diagram.set_language(self.lang)
+        board_row = QHBoxLayout()
+        board_row.setContentsMargins(0, 0, 0, 0)
+        board_row.setSpacing(8)
+        board_row.addWidget(self.chord_diagram)
+        board_row.addWidget(self.fretboard, 1)
+        main_lay.addLayout(board_row)
 
         # ===== Микшер (скрыт) =====
         self.mixer_panel = MixerWidget()
@@ -1322,6 +1339,8 @@ class MainWindow(QMainWindow):
         if getattr(self, "sync_shift_panel", None) is not None:
             self.sync_shift_panel.set_language(self.lang)
         self.fretboard.set_language(self.lang)
+        if getattr(self, "chord_diagram", None) is not None:
+            self.chord_diagram.set_language(self.lang)
         if getattr(self, "feedback_scale", None) is not None:
             self.feedback_scale.set_language(self.lang)
         self.mixer_panel.mp3_panel.set_language(self.lang)
@@ -2283,6 +2302,8 @@ class MainWindow(QMainWindow):
                 self.transport.set_pitch(value)
             except Exception:
                 pass
+        # D3: аккорды и тональность едут вместе со строем
+        self._rebuild_chord_timeline()
         self._update_mix_summary()
 
     def _wire_transport_pitch(self) -> None:
@@ -2296,6 +2317,108 @@ class MainWindow(QMainWindow):
             return
         try:
             t.set_pitch(self.pitch_semitones)
+        except Exception:
+            pass
+
+    # --- D3 (v3.0.0): аккорды, тональность и карточка аппликатуры ---
+
+    def _rebuild_chord_timeline(self) -> None:
+        """D3: пересчёт аккордов и тональности активной дорожки (с учётом строя).
+
+        Вызывается при загрузке песни, смене дорожки и смене транспонирования.
+        Дешёвый проход по нотам табулатуры; Song не меняется; при ошибке —
+        карточка просто остаётся пустой.
+        """
+        self._chord_changes = []
+        self._chord_starts = []
+        self._chord_key_label = ""
+        self._chord_tuning = ()
+        self._chord_capo = 0
+        self._chord_shown = ("", ())
+        handle = getattr(self, "song_handle", None)
+        widget = getattr(self, "chord_diagram", None)
+        if handle is None:
+            if widget is not None:
+                try:
+                    widget.set_key("")
+                    widget.clear()
+                except Exception:
+                    pass
+            return
+        try:
+            song = handle.get_song()
+        except Exception:
+            song = None
+        if song is not None:
+            idx = int(getattr(self, "active_track_idx", 0) or 0)
+            tracks = list(getattr(song, "tracks", None) or [])
+            track = tracks[max(0, min(idx, len(tracks) - 1))] if tracks else None
+            try:
+                changes, key = analyze_song(
+                    song, idx, int(getattr(self, "pitch_semitones", 0) or 0)
+                )
+            except Exception:
+                changes, key = [], None
+            self._chord_changes = list(changes or [])
+            self._chord_starts = [int(c.start_sample) for c in self._chord_changes]
+            self._chord_key_label = str(getattr(key, "label", "") or "") if key is not None else ""
+            if track is not None:
+                self._chord_tuning = tuple(getattr(track, "tuning", ()) or ())
+                self._chord_capo = int(getattr(track, "capo", 0) or 0)
+        if widget is not None:
+            try:
+                widget.set_key(self._chord_key_label)
+            except Exception:
+                pass
+        self._update_chord_view()
+
+    def _chord_sample_pos(self) -> int:
+        """Позиция для поиска аккорда: играет — audible-курсор, иначе начало сегмента."""
+        t = getattr(self, "transport", None)
+        if t is not None:
+            try:
+                pos = int(t.visual_sample_pos)
+                if pos > 0:
+                    return pos
+            except Exception:
+                pass
+        starts = getattr(self, "sample_starts", None) or []
+        if starts:
+            idx = max(0, min(int(getattr(self, "current_seg_idx", 0) or 0), len(starts) - 1))
+            return int(starts[idx])
+        return 0
+
+    def _update_chord_view(self, sample_pos=None) -> None:
+        """D3: показывает текущий аккорд и его аппликацию (без лишних repaint)."""
+        widget = getattr(self, "chord_diagram", None)
+        if widget is None:
+            return
+        pos = self._chord_sample_pos() if sample_pos is None else int(sample_pos)
+        change = chord_at(self._chord_changes, pos, self._chord_starts)
+        if change is None:
+            if self._chord_shown != ("", ()):
+                self._chord_shown = ("", ())
+                try:
+                    widget.set_chord("", None)
+                except Exception:
+                    pass
+            return
+        shape = None
+        try:
+            shape = shape_from_change(
+                change,
+                tuning=self._chord_tuning,
+                capo=self._chord_capo,
+                pitch_semitones=int(getattr(self, "pitch_semitones", 0) or 0),
+            )
+        except Exception:
+            shape = None
+        shown = (change.name, tuple(getattr(shape, "frets", ()) or ()))
+        if shown == self._chord_shown:
+            return
+        self._chord_shown = shown
+        try:
+            widget.set_chord(change.name, shape)
         except Exception:
             pass
 
@@ -3607,6 +3730,7 @@ class MainWindow(QMainWindow):
         self._sync_minimap_loop_visuals()
         self._sync_sync_overlay_from_transport()
         self._update_tab_peak_envelope()
+        self._rebuild_chord_timeline()
 
     def _apply_tab_edits(self, song) -> None:
         if not self.current_tab_path:
@@ -4011,6 +4135,8 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self._update_guitar_hud_idle()
+        # D3: карточка аккорда — для сегмента, куда перешли
+        self._update_chord_view()
 
     def _jump_to_segment(self, idx: int) -> None:
         if not self.segments or self.transport is None:
@@ -4361,6 +4487,8 @@ class MainWindow(QMainWindow):
         self.scrolltrack.set_position(beat, eff_bpm, snap=False)
         if self.scrolltrack_b.isVisible():
             self.scrolltrack_b.set_position(beat, eff_bpm, snap=False)
+        # D3: аккорд меняется вместе с позицией (дёшево: сравнение name+frets)
+        self._update_chord_view(pos)
 
         if self._step_mode_active and self.transport is not None:
             if self.transport.session.loops_run > self._step_loops_at_start:
