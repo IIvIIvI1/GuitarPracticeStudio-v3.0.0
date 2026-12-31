@@ -37,8 +37,17 @@ TARGET_SAMPLE_RATE = 48000
 DEFAULT_BLOCKSIZE = 256
 DEFAULT_GATE_DB = -45.0
 GATE_HYSTERESIS_DB = 3.0
+# Правка B (v3.0.0): усиление входа (gain), clamp −12…+24 дБ.
+MIN_GAIN_DB = -12.0
+MAX_GAIN_DB = 24.0
+DEFAULT_GAIN_DB = 0.0
+# Правка D (v3.0.0): канон clamp Noise Gate (используется и авто-калибровкой).
+MIN_GATE_DB = -70.0
+MAX_GATE_DB = -5.0
 DB_FLOOR = -90.0
 CLIP_DB = -1.0
+# Правка C (v3.0.0): CLIP-индикатор залипает на 1.5 с (канон порога — CLIP_DB).
+CLIP_HOLD_SEC = 1.5
 PEAK_HOLD_SEC = 1.2
 
 # Quick Ping Check (E1): клики 120 BPM, 10 кликов = 5 секунд (в пределах 5–8 с).
@@ -86,6 +95,42 @@ def _db(value: float) -> float:
     if value <= 1e-6:
         return DB_FLOOR
     return max(DB_FLOOR, 20.0 * math.log10(float(value)))
+
+
+def apply_gain(block: np.ndarray, gain_linear: float) -> np.ndarray:
+    """Правка B: усиление блока входа (вызывается в рабочем потоке, НЕ в колбэке).
+
+    0 дБ (gain_linear == 1.0) — быстрый путь: блок возвращается как есть,
+    без умножения и без копирования. Иначе блок умножается на коэффициент и
+    ограничивается ±1.0 (мягкий клип, чтобы не уйти в бесконечность).
+    """
+    try:
+        g = float(gain_linear)
+    except (TypeError, ValueError):
+        return block
+    if not math.isfinite(g) or g <= 0.0 or g == 1.0:
+        return block
+    return np.clip(block * g, -1.0, 1.0)
+
+
+def update_clip(level_db: float, now: float, clip_until: float) -> float:
+    """Правка C: чистая логика CLIP-латча (без потоков, легко тестируется).
+
+    Пока уровень >= CLIP_DB (−1.0 дБ), окно удержания продлевается до
+    now + CLIP_HOLD_SEC (1.5 с). Уже открытое окно никогда не укорачивается.
+    Возвращает новое время окончания удержания (time.monotonic-шкала).
+    """
+    try:
+        lvl = float(level_db)
+        cur = float(clip_until)
+        t = float(now)
+    except (TypeError, ValueError):
+        return 0.0
+    if not (math.isfinite(lvl) and math.isfinite(cur) and math.isfinite(t)):
+        return 0.0
+    if lvl >= CLIP_DB:
+        return max(cur, t + CLIP_HOLD_SEC)
+    return cur
 
 
 def _make_click(n: int, freq: float = 1000.0, sr: int = TARGET_SAMPLE_RATE) -> np.ndarray:
@@ -221,6 +266,9 @@ class AudioIn:
     def __init__(self, gate_db: float = DEFAULT_GATE_DB, blocksize: int = DEFAULT_BLOCKSIZE) -> None:
         self._blocksize = max(128, int(blocksize))
         self._gate = NoiseGate(gate_db)
+        # Правка B: усиление входа (дБ и линейный коэффициент для быстрого пути)
+        self._gain_db = float(DEFAULT_GAIN_DB)
+        self._gain_linear = 1.0
         self._state = InputState.IDLE
         self._error = ""
         self._device_index = -1
@@ -246,6 +294,8 @@ class AudioIn:
         self._peak_hold_until = 0.0
         self._gate_open = False
         self._clip = False
+        # Правка C: до какого момента (time.monotonic) держать CLIP-индикатор
+        self._clip_until_ts = 0.0
 
         # Quick Ping Check
         self._ping_active = False
@@ -259,6 +309,7 @@ class AudioIn:
         self._ping_click_frames: list[int] = []
         self._ping_click_cursor = 0
         self._ping_click_stream = None
+        self._ping_device_index: Optional[int] = None
         self._ping_out_latency = 0.0
         self._ping_prev_above = False
         self._ping_last_onset = -1e9
@@ -303,7 +354,13 @@ class AudioIn:
 
     @property
     def clip(self) -> bool:
-        return bool(self._clip)
+        """Правка C: CLIP-латч — True, пока не истекло окно удержания (1.5 с)."""
+        return bool(self._clip_until_ts > time.monotonic())
+
+    def reset_clip(self) -> None:
+        """Правка C: сбросить CLIP-латч (кнопка «Сброс CLIP» в диалоге «Аудио»)."""
+        self._clip_until_ts = 0.0
+        self._clip = False
 
     @property
     def gate_db(self) -> float:
@@ -311,9 +368,31 @@ class AudioIn:
 
     def set_gate_db(self, db: float) -> None:
         try:
-            self._gate.set_threshold_db(max(-70.0, min(-5.0, float(db))))
+            self._gate.set_threshold_db(max(MIN_GATE_DB, min(MAX_GATE_DB, float(db))))
         except (TypeError, ValueError):
             pass
+
+    @property
+    def gain_db(self) -> float:
+        """Правка B: текущее усиление входа в дБ (−12…+24)."""
+        return float(self._gain_db)
+
+    @property
+    def gain_linear(self) -> float:
+        """Правка B: линейный коэффициент усиления (0 дБ → 1.0)."""
+        return float(self._gain_linear)
+
+    def set_gain_db(self, db: float) -> None:
+        """Правка B: усиление входа, clamp −12…+24 дБ; 0 дБ → быстрый путь (×1.0)."""
+        try:
+            value = float(db)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(value):
+            return
+        value = max(MIN_GAIN_DB, min(MAX_GAIN_DB, value))
+        self._gain_db = value
+        self._gain_linear = 1.0 if value == 0.0 else 10.0 ** (value / 20.0)
 
     def reset_peak(self) -> None:
         self._peak_db = DB_FLOOR
@@ -369,6 +448,7 @@ class AudioIn:
             self._gate.reset()
             self._gate_open = False
             self._clip = False
+            self._clip_until_ts = 0.0
             self._worker_stop.clear()
             self._stream.start()
             self._worker = threading.Thread(target=self._worker_loop, daemon=True)
@@ -431,12 +511,16 @@ class AudioIn:
             # RMS и пик без крупных аллокаций
             acc = float(np.dot(buf, buf))
             rms = math.sqrt(acc / float(n)) if acc > 0.0 else 0.0
-            db = _db(rms)
+            # Правка B: сам сигнал в колбэке НЕ умножается (zero-alloc). Усиление
+            # учитывается сдвигом дБ: RMS и пик масштабируются линейно, поэтому
+            # сдвиг на gain_db точен, а аллокаций не добавляется.
+            gain_db = self._gain_db
+            db = max(DB_FLOOR, _db(rms) + gain_db)
             mx = float(buf.max())
             mn = float(buf.min())
             peak = mx if mx > -mn else -mn
             if peak > 1e-6:
-                pdb = 20.0 * math.log10(peak)
+                pdb = min(0.0, 20.0 * math.log10(peak) + gain_db)
                 if pdb > self._peak_db:
                     self._peak_db = pdb
                     self._peak_hold_until = time.perf_counter() + PEAK_HOLD_SEC
@@ -494,6 +578,11 @@ class AudioIn:
             except Exception:
                 pass
         data = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        # Правка B: усиление входа в рабочем потоке (НЕ в колбэке) — ДО RMS/пика
+        # (VU, gate, clip) и ДО записи в кольцо 48 кГц (Feedback видит усиленный
+        # сигнал). При 0 дБ (gain_linear == 1.0) умножения нет — быстрый путь.
+        if data.shape[0] > 0 and self._gain_linear != 1.0:
+            data = apply_gain(data, self._gain_linear)
         if data.shape[0] > 0:
             cap48 = int(self._pcm48.shape[0])
             w = self._pcm48_w
@@ -513,7 +602,10 @@ class AudioIn:
             prev = self._level_db
             self._level_db = db if db > prev else (prev * 0.75 + db * 0.25)
             self._gate_open = self._gate.update(self._level_db)
-            self._clip = bool(self._level_db >= CLIP_DB)
+            # Правка C: CLIP-латч — уровень >= CLIP_DB продлевает окно на 1.5 с
+            now_c = time.monotonic()
+            self._clip_until_ts = update_clip(self._level_db, now_c, self._clip_until_ts)
+            self._clip = bool(self._clip_until_ts > now_c)
 
         if self._peak_hold_until and time.perf_counter() > self._peak_hold_until:
             self._peak_db = max(DB_FLOOR, self._peak_db - 12.0)
@@ -537,11 +629,17 @@ class AudioIn:
 
     # --- Quick Ping Check ---
 
-    def start_ping_check(self, clicks: int = PING_CLICKS) -> bool:
-        """Клики 120 BPM + детекция атак входа; результат — в ping_result."""
+    def start_ping_check(self, clicks: int = PING_CLICKS, device_index: int | None = None) -> bool:
+        """Клики 120 BPM + детекция атак входа; результат — в ping_result.
+
+        Правка E: device_index — индекс ВЫБРАННОГО устройства вывода (None →
+        системное по умолчанию). Раньше клики всегда уходили на default-выход,
+        и задержка измерялась не для того устройства, которое слушает музыку.
+        """
         if sd is None or not self.is_running or self._ping_active:
             return False
         try:
+            self._ping_device_index = device_index
             total_clicks = max(PING_MIN_CLICKS, min(PING_MAX_CLICKS, int(clicks)))
             self._ping_clicks_total = total_clicks
             self._ping_onsets = []
@@ -566,6 +664,7 @@ class AudioIn:
             self._ping_click_cursor = 0
 
             self._ping_click_stream = sd.OutputStream(
+                device=device_index,
                 samplerate=TARGET_SAMPLE_RATE,
                 channels=1,
                 dtype="float32",
@@ -636,7 +735,9 @@ class AudioIn:
         if (now - self._ping_last_onset) < ONSET_REFRACTORY_SEC:
             return
         self._ping_last_onset = now
-        amp = 10.0 ** (thr / 20.0)
+        # Правка B: db/thr — в «усиленной» шкале, а buf — сырой сигнал, поэтому
+        # порог амплитуды переводим обратно в сырую шкалу (минус gain_db).
+        amp = 10.0 ** ((thr - self._gain_db) / 20.0)
         idx = 0
         try:
             absbuf = np.abs(buf[:n])

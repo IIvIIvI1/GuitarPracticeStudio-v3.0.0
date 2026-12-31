@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sys
@@ -19,6 +20,14 @@ def _is_valid_sf2(path: str) -> bool:
         return len(head) >= 12 and head[0:4] == b"RIFF" and head[8:12] == b"sfbk"
     except OSError:
         return False
+
+
+# v3.0.0 (шаг 2): три режима интерфейса — ключ ui_mode в settings.json
+UI_MODE_ANALYSIS = "analysis"
+UI_MODE_SYNC = "sync"
+UI_MODE_TRAINING = "training"
+UI_MODES = (UI_MODE_ANALYSIS, UI_MODE_SYNC, UI_MODE_TRAINING)
+UI_MODE_DEFAULT = UI_MODE_ANALYSIS
 
 
 class AppStorage:
@@ -86,6 +95,15 @@ class AppStorage:
                     data["sync_offset_ms"] = 0
                     changed = True
                     warn_key = "warn.sync_offset_reset"
+
+            # v3.0.0 (шаг 2): «режим новичка» (ui_beginner_mode) → единый режим ui_mode.
+            # Роль «режима новичка» берёт «Разбор» (analysis); старый ключ удаляется.
+            if "ui_beginner_mode" in data:
+                current = str(data.get("ui_mode", "") or "").strip().lower()
+                if current not in UI_MODES:
+                    data["ui_mode"] = UI_MODE_ANALYSIS
+                data.pop("ui_beginner_mode", None)
+                changed = True
 
             if version == 0:
                 data["schema_version"] = 1
@@ -192,10 +210,94 @@ class AppStorage:
         except OSError:
             pass
 
-    # --- v3.0.0 (Фаза 2): «режим новичка» (аддитивный ключ ui_beginner_mode) ---
+    # --- v3.0.0 (шаг 2): режим интерфейса (аддитивный ключ ui_mode) ---
+
+    def load_ui_mode(self) -> str:
+        """Режим интерфейса: "analysis" | "sync" | "training" (по умолчанию "analysis").
+
+        Неизвестное/битое значение (или отсутствие файла/ключа) → "analysis".
+        """
+        if not os.path.isfile(self.settings_path):
+            return UI_MODE_DEFAULT
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            raw = str(data.get("ui_mode", UI_MODE_DEFAULT) or "").strip().lower()
+        except (OSError, ValueError, TypeError, AttributeError):
+            return UI_MODE_DEFAULT
+        return raw if raw in UI_MODES else UI_MODE_DEFAULT
+
+    def save_ui_mode(self, value: str) -> None:
+        """Сохраняет только ключ ui_mode, не затирая остальные настройки и schema_version."""
+        mode = str(value or "").strip().lower()
+        if mode not in UI_MODES:
+            mode = UI_MODE_DEFAULT
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data["ui_mode"] = mode
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def load_ui_mode_tips_seen(self) -> list[str]:
+        """Режимы, для которых уже показана подсказка первого переключения."""
+        if not os.path.isfile(self.settings_path):
+            return []
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            raw = data.get("ui_mode_tips_seen", [])
+        except (OSError, ValueError, TypeError, AttributeError):
+            return []
+        if not isinstance(raw, (list, tuple)):
+            return []
+        seen: list[str] = []
+        for item in raw:
+            val = str(item or "").strip().lower()
+            if val in UI_MODES and val not in seen:
+                seen.append(val)
+        return seen
+
+    def save_ui_mode_tips_seen(self, modes) -> None:
+        """Сохраняет только ключ ui_mode_tips_seen, не затирая остальные настройки."""
+        clean: list[str] = []
+        for item in modes or ():
+            val = str(item or "").strip().lower()
+            if val in UI_MODES and val not in clean:
+                clean.append(val)
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data["ui_mode_tips_seen"] = clean
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    # --- v3.0.0 (Фаза 2): «режим новичка» (deprecated: удаляется на шаге 5) ---
 
     def load_beginner_mode(self) -> bool:
-        """True, если включён «режим новичка» (по умолчанию ВЫКЛ)."""
+        """DEPRECATED (v3.0.0, шаг 2): True, если включён «режим новичка».
+
+        Ключ ui_beginner_mode миграцией переводится в ui_mode = "analysis" и удаляется;
+        метод оставлен до удаления «режима новичка» из UI (шаг 5).
+        """
         if not os.path.isfile(self.settings_path):
             return False
         try:
@@ -206,7 +308,7 @@ class AppStorage:
             return False
 
     def save_beginner_mode(self, enabled: bool) -> None:
-        """Сохраняет только ключ ui_beginner_mode, не затирая остальные настройки."""
+        """DEPRECATED (v3.0.0, шаг 2): сохраняет ключ ui_beginner_mode (удаляется на шаге 5)."""
         data = {}
         if os.path.isfile(self.settings_path):
             try:
@@ -399,6 +501,7 @@ class AppStorage:
             "input_device": "",
             "input_noise_gate_db": -45.0,
             "input_offset_ms": 0,
+            "input_gain_db": 0.0,
         }
         if not os.path.isfile(self.settings_path):
             return cfg
@@ -420,6 +523,11 @@ class AppStorage:
             cfg["input_offset_ms"] = int(round(float(data.get("input_offset_ms", 0) or 0)))
         except (TypeError, ValueError):
             cfg["input_offset_ms"] = 0
+        try:
+            gain = float(data.get("input_gain_db", cfg["input_gain_db"]) or 0.0)
+            cfg["input_gain_db"] = round(max(-12.0, min(24.0, gain)), 1) if math.isfinite(gain) else 0.0
+        except (TypeError, ValueError):
+            cfg["input_gain_db"] = 0.0
         return cfg
 
     def save_input_settings(
@@ -446,6 +554,49 @@ class AppStorage:
                 data["input_offset_ms"] = int(round(float(offset_ms)))
             except (TypeError, ValueError):
                 data["input_offset_ms"] = 0
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    # --- Правка B (v3.0.0): усиление входа (аддитивный ключ input_gain_db) ---
+
+    def load_input_gain_db(self) -> float:
+        """Усиление входа AudioIn (дБ), clamp −12…+24, по умолчанию 0.0.
+
+        Ключ input_gain_db аддитивный: schema_version и остальные ключи не меняются.
+        """
+        if not os.path.isfile(self.settings_path):
+            return 0.0
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            value = float(data.get("input_gain_db", 0.0))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return 0.0
+        if not math.isfinite(value):
+            return 0.0
+        return round(max(-12.0, min(24.0, value)), 1)
+
+    def save_input_gain_db(self, db: float) -> None:
+        """Сохраняет только ключ input_gain_db (−12…+24 дБ), не затирая остальные."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        try:
+            value = float(db)
+        except (TypeError, ValueError):
+            value = 0.0
+        if not math.isfinite(value):
+            value = 0.0
+        data["input_gain_db"] = round(max(-12.0, min(24.0, value)), 1)
         try:
             with open(self.settings_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -504,7 +655,56 @@ class AppStorage:
         os.makedirs(self.storage_dir, exist_ok=True)
         if src.lower() != dst.lower():
             shutil.copyfile(src, dst)
+        # Правка F: помним, откуда скопирован банк (для показа пути в диалоге)
+        self.save_user_bank_source_path(src)
         return self.user_bank_path
+
+    # --- Правка F (v3.0.0): источник пользовательского банка SF2 ---
+
+    def load_user_bank_source_path(self) -> str:
+        """Путь, откуда скопирован банк (ключ user_bank_source_path); "" если неизвестен."""
+        if not os.path.isfile(self.settings_path):
+            return ""
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return str(data.get("user_bank_source_path", "") or "")
+        except (OSError, ValueError, TypeError, AttributeError):
+            return ""
+
+    def save_user_bank_source_path(self, path: str) -> None:
+        """Сохраняет только ключ user_bank_source_path, не затирая остальные настройки."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data["user_bank_source_path"] = str(path or "")
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def remove_user_bank(self) -> bool:
+        """Удаляет storage/user_bank.sf2 и сбрасывает user_bank_source_path.
+
+        Возвращает True, если файл банка реально был удалён.
+        """
+        removed = False
+        try:
+            if os.path.isfile(self.user_bank_path):
+                os.remove(self.user_bank_path)
+                removed = True
+        except OSError:
+            removed = False
+        self.save_user_bank_source_path("")
+        self.user_bank_confirmed_in_session = False
+        return removed
 
     def get_default_tabs_dir(self) -> str:
         cfg_file = os.path.join(self.storage_dir, "tabs_dir.json")

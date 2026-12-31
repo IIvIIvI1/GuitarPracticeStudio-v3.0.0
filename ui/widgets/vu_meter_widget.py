@@ -3,7 +3,12 @@
 Показывает уровень входа (дБ), пик-холд, состояние Noise Gate и клип.
 Цвета STUDIO_QSS: норма #10b981, близко к клипу #fbbf24, клип #fb7185.
 Виджет ничего не знает про sounddevice: UI только вызывает set_level(...)
-(данные берёт из core/audio_in.AudioIn.level_db / peak_db / gate_open).
+(данные берёт из core/audio_in.AudioIn.level_db / peak_db / gate_open / clip).
+
+Правка C (v3.0.0): порог красного сегмента = канон AudioIn.CLIP_DB (−1.0 дБ),
+константа импортируется, а не дублируется; −12 дБ остаётся «предупреждением»
+(жёлтый). Дополнительно справа от шкалы — лампа «CLIP» (#fb7185), которая
+горит, пока AudioIn.clip == True (латч 1.5 с в AudioIn).
 """
 
 from __future__ import annotations
@@ -12,15 +17,21 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from core.audio_in import CLIP_DB as AUDIO_CLIP_DB
+
 
 class VuMeterWidget(QWidget):
-    """Полоса уровня входа: 12 сегментов от −60 дБ до 0 дБ + пик-холд + индикатор gate."""
+    """Полоса уровня входа: 12 сегментов от −60 дБ до 0 дБ + пик-холд + gate + лампа CLIP."""
 
     MIN_DB = -60.0
     MAX_DB = 0.0
     WARN_DB = -12.0
-    CLIP_DB = -3.0
+    # Правка C: единый канон порога клипа (AudioIn.CLIP_DB = −1.0 дБ)
+    CLIP_DB = AUDIO_CLIP_DB
     SEGMENTS = 12
+    # Правка C: геометрия лампы CLIP справа от шкалы (px)
+    CLIP_LAMP_W = 26.0
+    CLIP_GAP = 6.0
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -42,7 +53,11 @@ class VuMeterWidget(QWidget):
         self._c_gate_off = QColor("#7a6f65")
         self._c_gate_on = QColor("#10b981")
         self._c_text = QColor("#9c9186")
+        self._c_clip_text = QColor("#12100e")
+        self._c_lamp_off_text = QColor("#7a6f65")
         self._font = QFont("Segoe UI", 7, QFont.Bold)
+        # Правка C: шрифт надписи «CLIP» внутри лампы (создаётся один раз)
+        self._font_clip = QFont("Segoe UI", 6, QFont.Bold)
         self._pen_track = QPen(QColor("#2a231e"), 1.0)
         self._pen_peak = QPen(QColor("#f5eee6"), 1.5)
         self._br_bg = QBrush(self._c_bg)
@@ -110,7 +125,9 @@ class VuMeterWidget(QWidget):
         # Подпись дБ справа
         txt_w = 44.0
         bar_x = 12.0
-        bar_w = max(20.0, w - bar_x - txt_w - 4.0)
+        # Правка C: справа от шкалы резервируем место под лампу CLIP
+        clip_w = self.CLIP_LAMP_W
+        bar_w = max(20.0, w - bar_x - txt_w - clip_w - self.CLIP_GAP - 4.0)
         gap = 2.0
         seg_w = max(2.0, (bar_w - gap * (self.SEGMENTS - 1)) / float(self.SEGMENTS))
 
@@ -144,6 +161,18 @@ class VuMeterWidget(QWidget):
             px = bar_x + peak_frac * bar_w
             p.setPen(self._pen_peak)
             p.drawLine(int(px), int(bar_y + 1), int(px), int(bar_y + bar_h - 1))
+
+        # Правка C: лампа CLIP (залипает на 1.5 с в AudioIn). Горит красным,
+        # пока clip == True; в покое — тёмная с приглушённой надписью.
+        clip_x = bar_x + bar_w + self.CLIP_GAP
+        clip_rect = QRectF(clip_x, bar_y, clip_w, bar_h)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._br_clip if self._clip else self._br_off)
+        p.drawRoundedRect(clip_rect, 2.0, 2.0)
+        p.setFont(self._font_clip)
+        p.setPen(self._c_clip_text if self._clip else self._c_lamp_off_text)
+        p.drawText(clip_rect, Qt.AlignCenter, "CLIP")
+        p.setFont(self._font)
 
         # Число дБ
         p.setFont(self._font)

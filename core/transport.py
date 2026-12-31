@@ -25,7 +25,7 @@ from core.count_in import (
 from core.gp_importer import LazySongHandle
 from core.loop_stretch_cache import LoopStretchCache
 from core.models import LoopRegion, PracticeSession, Song
-from core.mp3_loader import Mp3LoadResult, Mp3Loader
+from core.mp3_loader import LoadState, Mp3LoadResult, Mp3Loader
 from core.mp3_mixer import Mp3Mixer
 from core.mp3_resampler import resample_mp3_by_sync_map
 from core.peak_envelope import (
@@ -81,6 +81,8 @@ class _TransportSignals(_QtObject):
     mp3_error = _QtSignal(str)
     peaks_ready = _QtSignal()  # C3.3: огибающая пиков MP3 посчитана в фоне
     bank_error = _QtSignal(str)  # C3.5: банк .sf2 не загрузился — играет встроенный синтезатор
+    # P2 (v3.0.0): SF2-банк без нужных пресетов — трек(и) молчат (list[dict])
+    warnings_ready = _QtSignal(list)
     # v3.0.0: сдвиг MP3 ФАКТИЧЕСКИ изменился (эмит только при смене значения).
     # Единственный обратный сигнал: badge/панель/мини-карта читают одно значение.
     mp3_offset_applied = _QtSignal(int)
@@ -198,6 +200,11 @@ class Transport:
         # C3.5: сбой загрузки банка .sf2 -> сигнал в UI (эмит из фонового потока сборки)
         try:
             setattr(self.synth, "on_bank_error", self._on_engine_bank_error)
+        except Exception:
+            pass
+        # P2 (v3.0.0): диагностика «трек без звука» из рендера SynthEngine -> UI
+        try:
+            setattr(self.synth, "on_render_warnings", self._on_engine_render_warnings)
         except Exception:
             pass
         setter = getattr(self.audio, "set_mp3_mixer", None)
@@ -421,6 +428,28 @@ class Transport:
         """C3.5: колбэк SynthEngine из фонового потока -> Qt-сигнал в UI."""
         try:
             self._signals.bank_error.emit(str(payload))
+        except Exception:
+            pass
+
+    @property
+    def warnings_ready(self):
+        """P2: Qt-сигнал warnings_ready(list[dict]) — треки без звука (нет пресета)."""
+        return self._signals.warnings_ready
+
+    def _on_engine_render_warnings(self, warnings) -> None:
+        """P2: колбэк SynthEngine из потока рендера -> Qt-сигнал в UI.
+
+        Пустой список не эмитим (баннер не должен мигать). Поколения
+        (_build_gen/_mp3_gen/...) не затрагиваются: это только диагностика.
+        """
+        try:
+            payload = [dict(w) for w in (warnings or ()) if isinstance(w, dict)]
+        except Exception:
+            payload = []
+        if not payload:
+            return
+        try:
+            self._signals.warnings_ready.emit(payload)
         except Exception:
             pass
 
@@ -1133,10 +1162,41 @@ class Transport:
             self._rebuild_playback_buffer_async(keep_pos=True, with_preroll=False)
 
     def restore_mp3_binding(self) -> bool:
-        """C1: восстанавливает привязку MP3 по (source_sha256, timeline_sha256)."""
-        if self.song_handle is None or not self._source_sha256:
+        """C1: восстанавливает привязку MP3 по (source_sha256, timeline_sha256).
+
+        v3.0.0 (фикс конфликта SF2/MP3): раньше метод выходил с False, если
+        `_mp3_binding is not None`. А `release_buffers()` обнуляет буфер MP3,
+        но саму привязку оставляет — поэтому после смены SF2-банка
+        (clear_cache → prepare_tracks_async → release_buffers) MP3 больше не
+        возвращался. Теперь порядок такой:
+          1) буфер уже есть (`_mp3_buf is not None`) — ничего не делаем;
+          2) декодирование уже идёт (loader в состоянии LOADING) — не мешаем;
+          3) есть своя привязка (`_mp3_binding`) — перезагружаем файл по её
+             пути (работает и для демо/табов без source_sha256, где store пуст);
+          4) иначе — прежний lookup в TabMp3Store по (source_sha256,
+             timeline_sha256).
+        Повторная загрузка идёт тем же путём, что attach_mp3
+        (`_attach_mp3_impl`): `_mp3_gen` растёт, `_mp3_pending_gen` обновляется.
+        """
+        if self._mp3_buf is not None:
             return False
-        if self._mp3_buf is not None or self._mp3_binding is not None:
+        try:
+            if self._mp3_loader.state is LoadState.LOADING:
+                return False
+        except Exception:
+            pass
+
+        # 3) Привязка уже известна (после release_buffers она сохраняется)
+        binding = self._mp3_binding
+        if binding is not None:
+            path = Path(str(binding.mp3_path or ""))
+            if path.is_file():
+                return self._attach_mp3_impl(
+                    path, int(binding.mp3_offset_ms), binding, persist=False
+                )
+
+        # 4) Прежний путь: lookup в хранилище по (source_sha256, timeline_sha256)
+        if self.song_handle is None or not self._source_sha256:
             return False
         src_sha, tl_sha = self._song_keys()
         store = self._get_mp3_store()

@@ -257,8 +257,10 @@ class _FretboardScene:
 
         # Готовые перья paintEvent (ни одного QPen в кадре)
         self._pen_card_border = QPen(QColor("#1f2937"), 1.0)
-        self._pen_fret_shadow = QPen(QColor(15, 8, 5, 190), 2.5)
-        self._pen_fret_metal = QPen(QColor("#cbd5e1"), 2.0)
+        # Лады: тоньше, темнее, металлически-серые (не белые) — сетка это фон
+        self._pen_fret_shadow = QPen(QColor(8, 5, 3, 150), 1.6)
+        self._pen_fret_metal = QPen(QColor("#8d949e"), 1.0)
+        self._pen_fret_hi = QPen(QColor(226, 232, 240, 46), 0.5)
         self._pen_nut = QPen(QColor("#94a3b8"), 1.0)
         self._pen_chord_box = QPen(QColor("#38bdf8"), 1.2)
         self._pen_note_normal = QPen(QColor("#ffffff"), 1.8)
@@ -276,28 +278,51 @@ class _FretboardScene:
 
         # LUT затухания: 12 ступеней альфы на каждую струну (ноль аллокаций в кадре)
         self._afterglow_cols = []
-        self._string_glow_cols = []
         for c in self._qcols:
             ag = []
-            sg = []
             for i in range(self.AFTERGLOW_STEPS):
                 k = 1.0 - i / float(self.AFTERGLOW_STEPS)
                 a1 = QColor(c)
                 a1.setAlpha(int(170 * k * k))
                 ag.append(a1)
-                a2 = QColor(c)
-                a2.setAlpha(int(96 * k * k))
-                sg.append(a2)
             self._afterglow_cols.append(ag)
-            self._string_glow_cols.append(sg)
 
-        # Переиспользуемые перья: цвет и толщина меняются через setColor/setWidthF
-        self._glow_pen = QPen(QColor("#ffffff"), 3.0)
-        self._glow_pen.setCapStyle(Qt.RoundCap)
+        # Переиспользуемое перо кольца afterglow (цвет меняется через setColor)
         self._ag_pen = QPen(QColor("#ffffff"), 2.0)
         self._ag_pen.setCapStyle(Qt.RoundCap)
-        self._shadow_pen = QPen(QColor(10, 5, 3, 180), 2.0)
-        self._string_pen = QPen(QColor("#e2e8f0"), 1.5)
+
+        # --- P2 (объём грифа): кэш струн — металл, тень на дерево, блик, «зажжённая» струна
+        # Толщины: 1-я тонкая → 6-я толстая (пропорционально реальным струнам;
+        # любая струна толще лада 1.0 px — струны главнее сетки)
+        self._string_lws = [1.1 + i * 0.42 for i in range(6)]
+        # Неактивная струна: тёплый металл; темнее ладов (#8d949e), но светлее прежнего графита
+        self._c_string_metal = QColor(138, 122, 103)  # #8a7a67
+        self._c_string_hi = QColor(255, 244, 226, 96)  # верхний блик металла
+        self._string_base_pens = []
+        self._string_top_pens = []
+        self._string_wood_pens = []
+        self._string_lit_pens = []
+        for i in range(6):
+            lw = self._string_lws[i]
+            base = QPen(self._c_string_metal, lw)
+            base.setCapStyle(Qt.RoundCap)
+            self._string_base_pens.append(base)
+            top = QPen(self._c_string_hi, max(0.5, lw * 0.34))
+            top.setCapStyle(Qt.RoundCap)
+            self._string_top_pens.append(top)
+            wood = QPen(QColor(10, 6, 3, 34), lw + 1.5)  # мягкая тень на дерево (alpha 30–40)
+            wood.setCapStyle(Qt.RoundCap)
+            self._string_wood_pens.append(wood)
+            c = self._qcols[i]
+            # Активная струна: цвет струны, высветленный к белому (светло-зелёный/белый блик)
+            lit = QColor(
+                int(c.red() * 0.42 + 255 * 0.58),
+                int(c.green() * 0.42 + 255 * 0.58),
+                int(c.blue() * 0.42 + 255 * 0.58),
+            )
+            lit_pen = QPen(lit, lw + 0.3)
+            lit_pen.setCapStyle(Qt.RoundCap)
+            self._string_lit_pens.append(lit_pen)
 
         # Кэшированные градиенты-ореолы: локальный радиус 1.0 → масштаб кистью в кадре
         self._halo_brushes = []
@@ -320,15 +345,28 @@ class _FretboardScene:
         self._rebuild_wood_cache()
 
     def _rebuild_wood_cache(self):
-        """Градиент накладки: x0 = left_pad → taper = 5.0, координаты постоянны."""
+        """Градиент накладки (сверху светлее, снизу темнее) + мягкая виньетка.
+
+        Обе кисти кэшируются и пересобираются только при изменении размера
+        (resizeEvent) или в __init__ — в paintEvent конструкторов Qt нет.
+        """
         yt = self.top_pad + 5.0
         yb = max(yt + 12.0, float(self.height()) - self.bot_pad - 5.0)
         g = QLinearGradient(0.0, yt, 0.0, yb)
-        g.setColorAt(0.0, QColor("#24140e"))
-        g.setColorAt(0.5, QColor("#362016"))
-        g.setColorAt(1.0, QColor("#21120c"))
+        g.setColorAt(0.0, QColor("#3a2318"))
+        g.setColorAt(0.55, QColor("#2c1810"))
+        g.setColorAt(1.0, QColor("#1b0e08"))
         self._wood_grad = g
         self._wood_brush = QBrush(g)
+        # Мягкая виньетка: затемнение к краям накладки (гриф — объёмная дека)
+        x_left = float(self.left_pad)
+        x_right = max(x_left + 1.0, float(self.width()))
+        vg = QLinearGradient(x_left, 0.0, x_right, 0.0)
+        vg.setColorAt(0.0, QColor(8, 4, 2, 92))
+        vg.setColorAt(0.16, QColor(8, 4, 2, 0))
+        vg.setColorAt(0.84, QColor(8, 4, 2, 0))
+        vg.setColorAt(1.0, QColor(8, 4, 2, 82))
+        self._wood_vignette_brush = QBrush(vg)
 
     def set_scale_overlay(self, box_points):
         """Устанавливает фоновый блок гаммы/пентатоники: список (струна, лад, is_root)."""
@@ -620,6 +658,38 @@ class _FretboardScene:
         if ms > self._pm_max:
             self._pm_max = ms
 
+    def _paint_string_halos(self, p: QPainter, s: int) -> None:
+        """P2: локальный ореол под струной — только вокруг звучащих нот этой струны.
+
+        Использует кэшированный радиальный градиент `_halo_brushes` (локальный
+        радиус 1.0): масштабируем эллипс — по струне шире, поперёк уже. Ни одного
+        конструктора Qt в кадре; afterglow-кольца рисуются отдельно (минимально).
+        """
+        if not self._cur_pts:
+            return
+        brush = self._halo_brushes[(s - 1) % len(self._halo_brushes)]
+        radius_x = self.RADIUS * 2.3
+        radius_y = max(6.0, self.RADIUS * 1.05)
+        for st, fr in self._cur_pts:
+            if st != s:
+                continue
+            if fr > 0:
+                if fr - 1 < self.view_pos or fr > self.view_pos + self.VISIBLE_FRETS:
+                    continue
+                mx = self._fret_x(fr - 0.5)
+            else:
+                if self.view_pos > 0.5:
+                    continue
+                mx = self._fret_x(0) + 8.0
+            my = self._string_y(s, mx)
+            p.save()
+            p.translate(mx, my)
+            p.scale(radius_x, radius_y)
+            p.setPen(Qt.NoPen)
+            p.setBrush(brush)
+            p.drawEllipse(QPointF(0.0, 0.0), 1.0, 1.0)
+            p.restore()
+
     def _paint_scene(self, p: QPainter) -> None:
         """Вся сцена грифа в уже открытый QPainter (0 конструкторов QPen/Brush/Color/Font)."""
         now = time.perf_counter()
@@ -659,6 +729,9 @@ class _FretboardScene:
         ])
         p.setBrush(self._wood_brush)
         p.drawPolygon(neck_poly)
+        # Мягкая виньетка по краям накладки (кэшированная кисть, без аллокаций)
+        p.setBrush(self._wood_vignette_brush)
+        p.drawPolygon(neck_poly)
 
         # Перламутровые точки ладов и подписи номеров снизу
         p.setFont(self._font_fret)
@@ -685,10 +758,13 @@ class _FretboardScene:
             if fx < x0 or fx > x1:
                 continue
             yt, yb = self._neck_bounds(fx)
+            # Приглушённые металлические лады: тень + тонкий серый штрих + слабый блик
             p.setPen(self._pen_fret_shadow)
-            p.drawLine(QPointF(fx + 1.5, yt), QPointF(fx + 1.5, yb))
+            p.drawLine(QPointF(fx + 0.9, yt), QPointF(fx + 0.9, yb))
             p.setPen(self._pen_fret_metal)
             p.drawLine(QPointF(fx, yt), QPointF(fx, yb))
+            p.setPen(self._pen_fret_hi)
+            p.drawLine(QPointF(fx - 0.8, yt), QPointF(fx - 0.8, yb))
 
         # Костяной верхний порожек
         if a < 0.5:
@@ -699,34 +775,35 @@ class _FretboardScene:
             p.drawRoundedRect(QRectF(nx - 4.5, yt - 2, 6.5, yb - yt + 4), 2, 2)
 
         # Струны и цветные метки открытых струн слева
+        # P2 (объём): локальный ореол под активной струной → тень на дерево → металл → блик.
+        # Сплошной неоновой полосы по всей струне больше нет.
         p.setFont(self._font_open)
         glow_steps = self._string_glow_steps(now)
+        n_pen = len(self._string_base_pens)
         for s in range(1, self.STRINGS + 1):
             y0_s = self._string_y(s, x0)
             y1_s = self._string_y(s, x1)
-            lw = 1.1 + (s - 1) * 0.35
-            # C3.2: спокойные графитовые струны; цвет STRING_COLORS загорается при звучании
-            scol = self._c_string_idle
-
-            # Подсветка активной струны (B5.2): мягкое свечение под нитью, без градиентов
+            idx = min(s - 1, n_pen - 1)
+            lw = self._string_lws[idx]
             step = glow_steps[s - 1]
-            if step >= 0:
-                glow_col = self._string_glow_cols[(s - 1) % len(self._string_glow_cols)][step]
-                for extra in (6.0, 3.0):
-                    self._glow_pen.setColor(glow_col)
-                    self._glow_pen.setWidthF(lw + extra)
-                    p.setPen(self._glow_pen)
-                    p.drawLine(QPointF(x0, y0_s), QPointF(x1, y1_s))
 
-            self._shadow_pen.setWidthF(lw + 0.8)
-            p.setPen(self._shadow_pen)
-            p.drawLine(QPointF(x0, y0_s + 2.0), QPointF(x1, y1_s + 2.0))
-            self._string_pen.setColor(scol)
-            self._string_pen.setWidthF(lw)
-            p.setPen(self._string_pen)
+            # 1) Мягкий ореол ТОЛЬКО вокруг звучащих нот этой струны (не по всей длине)
+            if step == 0:
+                self._paint_string_halos(p, s)
+
+            # 2) Мягкая тень струны на дерево (alpha 34), 1 px ниже
+            p.setPen(self._string_wood_pens[idx])
+            p.drawLine(QPointF(x0, y0_s + 1.3), QPointF(x1, y1_s + 1.3))
+
+            # 3) Основной штрих: неактивная — металл; активная — высветленная (без заливки)
+            p.setPen(self._string_lit_pens[idx] if step == 0 else self._string_base_pens[idx])
             p.drawLine(QPointF(x0, y0_s), QPointF(x1, y1_s))
 
-            p.setPen(self._qcols[(s - 1) % len(self._qcols)])
+            # 4) Блик сверху (тонкая светлая нить) — «металлический» объём
+            p.setPen(self._string_top_pens[idx])
+            p.drawLine(QPointF(x0, y0_s - lw * 0.34), QPointF(x1, y1_s - lw * 0.34))
+
+            p.setPen(self._qcols[idx])
             p.drawText(QRectF(6, y0_s - 9, 36, 18), Qt.AlignVCenter | Qt.AlignLeft, self._open_labels[s - 1])
 
         # C3.2: аккуратная отметка порожка каподастра на соответствующем ладу

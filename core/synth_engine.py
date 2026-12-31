@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import shutil
 import numpy as np
@@ -10,6 +11,95 @@ from core.models import Note, Song, Technique, Track
 GUITAR_OPEN_MIDI = (64, 59, 55, 50, 45, 40, 35)
 BASS_OPEN_MIDI = (43, 38, 33, 28, 23, 18)
 DRUM_STRING_MAP = {1: 36, 2: 38, 3: 42, 4: 46, 5: 50, 6: 43}
+
+# P2 (v3.0.0): диагностика «трек без звука» после рендера через SF2-банк.
+# program_select() в tinysoundfont бросает RuntimeError, если банк/пресет не
+# найден, поэтому «пресет не назначен» определяется по исключению (см.
+# _render_tsf_single_with_synth). Поведение рендера (звук) не меняется.
+PRESET_NOT_FOUND = "preset_not_found"
+SILENT_TRACK = "silent_track"
+SILENT_RMS_THRESHOLD = 1e-5
+
+
+def _buffer_rms(buf) -> float:
+    """P2: RMS буфера трека для диагностики «трек без звука» (без копий)."""
+    if buf is None:
+        return 0.0
+    try:
+        x = np.asarray(buf, dtype=np.float32).ravel()
+        n = int(x.size)
+        if n <= 0:
+            return 0.0
+        acc = float(np.dot(x, x))
+        return math.sqrt(acc / float(n)) if acc > 0.0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def analyze_render_warnings(tracks, program_select_results, rms_list) -> list[dict]:
+    """P2: чистая логика предупреждений «трек без звука» (без рендера и Qt).
+
+    tracks — список треков (объекты с .name/.index) или строк-имён;
+    program_select_results — по элементу на трек: True/False либо словарь
+        {"ok": bool, "prog": int, "bank": int, "sfid": int, "notes": int};
+    rms_list — RMS буфера трека после рендера (float; 0.0 — тишина).
+
+    Возвращает list[dict] с полями track_name, reason, prog, bank, sfid:
+      * reason == "preset_not_found" — program_select не назначил тембр
+        (ни программа трека, ни preset 0/0 не найдены в банке);
+      * reason == "silent_track" — тембр есть, но буфер трека тишины.
+    Треки без нот (notes == 0) пропускаются — это не ошибка.
+    """
+    warnings: list[dict] = []
+    names = list(tracks or ())
+    results = list(program_select_results or ())
+    rms_values = list(rms_list or ())
+    for i, tr in enumerate(names):
+        name = getattr(tr, "name", None)
+        if name is None and isinstance(tr, str):
+            name = tr
+        name = str(name or "").strip() or f"Track {i + 1}"
+        res = results[i] if i < len(results) else True
+        prog = bank = sfid = None
+        if isinstance(res, dict):
+            ok = bool(res.get("ok", True))
+            prog = res.get("prog")
+            bank = res.get("bank")
+            sfid = res.get("sfid")
+            try:
+                notes = int(res.get("notes", 1))
+            except (TypeError, ValueError):
+                notes = 1
+        else:
+            ok = bool(res)
+            notes = 1
+        if notes <= 0:
+            continue
+        try:
+            rms = float(rms_values[i]) if i < len(rms_values) else 0.0
+        except (TypeError, ValueError):
+            rms = 0.0
+        if not ok:
+            warnings.append(
+                {
+                    "track_name": name,
+                    "reason": PRESET_NOT_FOUND,
+                    "prog": prog,
+                    "bank": bank,
+                    "sfid": sfid,
+                }
+            )
+        elif rms < SILENT_RMS_THRESHOLD:
+            warnings.append(
+                {
+                    "track_name": name,
+                    "reason": SILENT_TRACK,
+                    "prog": prog,
+                    "bank": bank,
+                    "sfid": sfid,
+                }
+            )
+    return warnings
 
 
 def _is_ascii_path(path: str) -> bool:
@@ -395,6 +485,9 @@ class SynthEngine:
         # C3.5: сбой загрузки .sf2 -> откат на встроенный синтезатор + подсказка в UI
         self.bank_error: str = ""
         self.on_bank_error = None  # callback(str) — вызывается при сбое sfload
+        # P2 (v3.0.0): треки без звука (пресет не найден в банке / буфер тишины)
+        self.last_render_warnings: list = []
+        self.on_render_warnings = None  # callback(list[dict]) из потока рендера
 
     def set_user_bank(self, path: str | None) -> None:
         self.user_bank_path = path
@@ -543,12 +636,19 @@ class SynthEngine:
                 self._note_bank_error(exc)
             if sfid is not None:
                 self.bank_error = ""
+                track_status: list[dict] = []
                 try:
                     for tr in song.tracks:
-                        buf = self._render_tsf_single_with_synth(song, synth, sfid, total, tr.index)
+                        tr_status: dict = {}
+                        buf = self._render_tsf_single_with_synth(
+                            song, synth, sfid, total, tr.index, status_out=tr_status
+                        )
                         buf *= float(master_gain)
                         if self.auto_balance:
                             self._auto_balance_track(tr, buf)
+                        # P2: RMS трека — для диагностики «трек без звука»
+                        tr_status["rms"] = _buffer_rms(buf)
+                        track_status.append(tr_status)
                         if callable(on_track):
                             on_track(tr.index, buf)
                         del buf
@@ -557,6 +657,14 @@ class SynthEngine:
                         synth.delsynth()
                     except Exception:
                         pass
+                # P2: собираем предупреждения и отдаём наверх (звук не меняем)
+                self._publish_render_warnings(
+                    analyze_render_warnings(
+                        song.tracks,
+                        track_status,
+                        [float(s.get("rms", 0.0) or 0.0) for s in track_status],
+                    )
+                )
                 return
 
         # C3.5: банк невалиден или не загрузился — встроенный Karplus-синтезатор
@@ -582,9 +690,33 @@ class SynthEngine:
         self.render_all_tracks_streaming(song, master_gain=master_gain, on_track=_collect)
         return result
 
-    def _render_tsf_single_with_synth(self, song: Song, synth, sfid, target_len: int, track_index: int) -> np.ndarray:
-        """Рендер одной дорожки через уже загруженный Synth (без повторного sfload)."""
+    def _publish_render_warnings(self, warnings) -> None:
+        """P2: сохраняет список предупреждений и отдаёт колбэку (из потока рендера)."""
+        items = [dict(w) for w in (warnings or ()) if isinstance(w, dict)]
+        self.last_render_warnings = items
+        if not items:
+            return
+        cb = self.on_render_warnings
+        if callable(cb):
+            try:
+                cb(items)
+            except Exception:
+                pass
+
+    def _render_tsf_single_with_synth(
+        self, song: Song, synth, sfid, target_len: int, track_index: int, status_out=None
+    ) -> np.ndarray:
+        """Рендер одной дорожки через уже загруженный Synth (без повторного sfload).
+
+        P2: в status_out (если передан dict) пишется диагностика по треку:
+        ok (удалось ли program_select), prog/bank/sfid (что реально назначено),
+        notes (сколько нот попало в рендер).
+        """
         events: list[tuple[int, int, str, int, int, int]] = []
+        preset_ok = False
+        prog_used = -1
+        bank_used = -1
+        notes_count = 0
         for track in song.tracks:
             if track.index != track_index:
                 continue
@@ -592,14 +724,20 @@ class SynthEngine:
             ch = 9 if is_drum else (track.index if track.index < 9 else min(15, track.index + 1))
             bank = 128 if is_drum else 0
             prog = 0 if is_drum else max(0, min(127, int(track.program)))
+            prog_used, bank_used = prog, bank
 
+            # tinysoundfont бросает RuntimeError, если банк/пресет не найден:
+            # именно этот случай P2 и показывает в баннере (звук не подменяем).
             try:
                 synth.program_select(ch, sfid, bank, prog)
+                preset_ok = True
             except Exception:
                 try:
                     synth.program_select(ch, sfid, 0, 0)
+                    preset_ok = True
+                    prog_used, bank_used = 0, 0
                 except Exception:
-                    pass
+                    preset_ok = False
 
             synth.control_change(ch, 7, 115)
             if not is_drum:
@@ -624,6 +762,7 @@ class SynthEngine:
                             events.append((on_pos, 1, "bend", ch, bend_val, 0))
                         events.append((on_pos, 2, "on", ch, midi, vel))
                         events.append((off_pos, 0, "off", ch, midi, 0))
+                        notes_count += 1
 
         events.sort(key=lambda e: (e[0], e[1]))
         mix = np.zeros((target_len, 2), dtype=np.float32)
@@ -643,4 +782,11 @@ class SynthEngine:
                 elif act == "bend":
                     synth.pitchbend(ch, a1)
                 ev_idx += 1
+        # P2: диагностика трека наверх (рендер и звук не меняются)
+        if isinstance(status_out, dict):
+            status_out["ok"] = bool(preset_ok)
+            status_out["prog"] = int(prog_used)
+            status_out["bank"] = int(bank_used)
+            status_out["sfid"] = sfid if isinstance(sfid, int) else None
+            status_out["notes"] = int(notes_count)
         return mix

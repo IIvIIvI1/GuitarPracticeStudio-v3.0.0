@@ -4,9 +4,10 @@ import bisect
 import os
 import time
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QActionGroup, QDesktopServices, QFont
+from PySide6.QtGui import QActionGroup, QDesktopServices, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QButtonGroup,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QScrollBar,
     QSlider,
     QSplitter,
+    QToolTip,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
@@ -46,7 +48,7 @@ from core.sync_map import SyncMap
 from core.synth_engine import SynthEngine
 from core.tab_edits import TabEdit, TabEditStore, compute_file_sha256
 from core.transport import Transport
-from storage.app_storage import AppStorage
+from storage.app_storage import AppStorage, UI_MODE_DEFAULT, UI_MODES
 from storage.exercise_store import ExerciseStore, compute_file_sha256 as _sha256_file
 from ui.i18n import load_lang, save_lang, tr
 from ui.icons import ensure_icon_files, icon
@@ -417,6 +419,32 @@ QFrame#ZoomGroup QPushButton:hover {
 QFrame#ZoomGroup QPushButton:pressed {
     background-color: #191512;
 }
+/* v3.0.0 (шаг 2): сегментированный переключатель режимов («Разбор» / «Синхронизация» / «Тренировка») */
+QFrame#ModeGroup {
+    background-color: #151210;
+    border: 1px solid #342c26;
+    border-radius: 7px;
+}
+QFrame#ModeGroup QPushButton {
+    border: none;
+    background: transparent;
+    padding: 4px 9px;
+    min-height: 22px;
+    color: #9c9186;
+    font-weight: 600;
+    font-size: 12px;
+}
+QFrame#ModeGroup QPushButton:hover {
+    background-color: #2b241f;
+    border-radius: 5px;
+    color: #f5eee6;
+}
+QFrame#ModeGroup QPushButton:checked {
+    background-color: #10b981;
+    border-radius: 5px;
+    color: #041f14;
+    font-weight: 700;
+}
 
 /* ===== Статус-бар ===== */
 QStatusBar {
@@ -487,6 +515,9 @@ class MainWindow(QMainWindow):
         except Exception:
             self.beginner_mode = False
         self._beginner_saved_vis: dict = {}
+        # v3.0.0 (шаг 2): режим интерфейса («Разбор» / «Синхронизация» / «Тренировка»)
+        self.ui_mode: str = UI_MODE_DEFAULT
+        self._ui_mode_tips_seen: list = []
 
         ensure_icon_files()
 
@@ -555,7 +586,8 @@ class MainWindow(QMainWindow):
         self._step_start_measure: int = 0
         self._pitch_hint_shown: bool = False
 
-        # B5.5: режим фокуса (F11 / Esc) — нижний док скрыт, виджеты не уничтожаются
+        # v3.0.0 (C2): режим фокуса (F11 / Esc) — вариант A: транспорт остаётся,
+        # скрываются карточки/мини-карта; виджеты не уничтожаются
         self.focus_mode: bool = False
 
         # v3.0.0: контроллеры (разбиение монолита, п.2.4 ARCHITECTURE_LIMITS):
@@ -593,6 +625,8 @@ class MainWindow(QMainWindow):
         try:
             _in_cfg = self.storage.load_input_settings()
             self.audio_in = AudioIn(gate_db=float(_in_cfg.get("input_noise_gate_db", -45.0)))
+            # Правка B (v3.0.0): сохранённое усиление входа применяется сразу при старте
+            self.audio_in.set_gain_db(float(_in_cfg.get("input_gain_db", 0.0) or 0.0))
             self.feedback = FeedbackAnalyzer(
                 self.audio_in,
                 chunk_seconds=self.feedback_chunk_seconds,
@@ -634,9 +668,19 @@ class MainWindow(QMainWindow):
         self.perf = PerfMeter(os.path.join(self.storage.storage_dir, "perf_log.jsonl"))
 
         self._bg_status_text: str = ""
+        # Правка P1a: True, пока в статус-баре висит текст подготовки/пересборки
+        self._bg_preparing: bool = False
 
         self._build_ui()
         self._apply_language()
+
+        # v3.0.0 (шаг 2): горячие клавиши режимов интерфейса (Ctrl+1 / Ctrl+2 / Ctrl+3)
+        self._mode_shortcuts = []
+        for _seq, _mode in (("Ctrl+1", "analysis"), ("Ctrl+2", "sync"), ("Ctrl+3", "training")):
+            _sc = QShortcut(QKeySequence(_seq), self)
+            _sc.setContext(Qt.WindowShortcut)
+            _sc.activated.connect(lambda m=_mode: self.set_ui_mode(m))
+            self._mode_shortcuts.append(_sc)
 
         # E2 (v3.0.0): раз в 500 мс забираем результаты анализа Feedback Mode
         self._feedback_timer = QTimer(self)
@@ -673,6 +717,20 @@ class MainWindow(QMainWindow):
             ru, en = fallbacks.get(warn_key, (warn_key, warn_key))
             self.warn_lbl.setText(self._safe_tr(warn_key, ru, en))
             self.warn_banner.setVisible(True)
+
+        # v3.0.0 (шаг 2): применить сохранённый режим интерфейса (без перезаписи settings.json)
+        try:
+            self.ui_mode = str(self.storage.load_ui_mode())
+        except Exception:
+            self.ui_mode = UI_MODE_DEFAULT
+        try:
+            self._ui_mode_tips_seen = list(self.storage.load_ui_mode_tips_seen())
+        except Exception:
+            self._ui_mode_tips_seen = []
+        try:
+            self.set_ui_mode(self.ui_mode, save=False, show_tip=False)
+        except Exception:
+            pass
 
         self._check_soundfont_status()
         self._load_builtin_demo("chromatic_1234")
@@ -827,6 +885,27 @@ class MainWindow(QMainWindow):
         self.title_lbl = QLabel()
         self.title_lbl.setFont(QFont("Segoe UI", 13, QFont.Bold))
         hl.addWidget(self.title_lbl, 1)
+
+        # --- Группа 3.5 (v3.0.0, шаг 2): переключатель режимов интерфейса ---
+        self.mode_group = QFrame()
+        self.mode_group.setObjectName("ModeGroup")
+        mgl = QHBoxLayout(self.mode_group)
+        mgl.setContentsMargins(3, 3, 3, 3)
+        mgl.setSpacing(2)
+        self._mode_buttons: dict[str, QPushButton] = {}
+        self._mode_btn_group = QButtonGroup(self)
+        self._mode_btn_group.setExclusive(True)
+        for _mkey, _micon in (("analysis", "book-open"), ("sync", "music"), ("training", "mic")):
+            _mb = QPushButton()
+            _mb.setCheckable(True)
+            _mb.setFocusPolicy(Qt.NoFocus)
+            _mb.setIcon(icon(_micon, "#f5eee6", 16))
+            _mb.setIconSize(QSize(16, 16))
+            _mb.clicked.connect(lambda _c=False, m=_mkey: self.set_ui_mode(m))
+            self._mode_btn_group.addButton(_mb)
+            self._mode_buttons[_mkey] = _mb
+            mgl.addWidget(_mb)
+        hl.addWidget(self.mode_group)
 
         hl.addWidget(_vsep())
 
@@ -1296,6 +1375,9 @@ class MainWindow(QMainWindow):
         # Меню ⋯
         self.btn_main_menu.setToolTip("Меню настроек и режимов" if L == "ru" else "Settings & modes menu")
 
+        # v3.0.0 (шаг 2): подписи и тултипы переключателя режимов
+        self._apply_mode_texts()
+
         # Навигация
         self.hdr_nav.setText(self._safe_tr("sec_nav", "НАВИГАЦИЯ И СТАРТ", "NAVIGATION & START"))
         self.btn_bar_prev.setText(self._safe_tr("btn_bar_prev", "Такт", "Bar"))
@@ -1584,6 +1666,145 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    # --- v3.0.0 (шаг 2): режимы интерфейса («Разбор» / «Синхронизация» / «Тренировка») ---
+
+    def _apply_mode_texts(self) -> None:
+        """Подписи и тултипы кнопок-режимов (RU/EN)."""
+        btns = getattr(self, "_mode_buttons", None)
+        if not btns:
+            return
+        labels = {
+            "analysis": self._safe_tr("mode_analysis", "Разбор", "Analysis"),
+            "sync": self._safe_tr("mode_sync", "Синхронизация", "MP3 sync"),
+            "training": self._safe_tr("mode_training", "Тренировка", "Training"),
+        }
+        tips = {
+            "analysis": self._safe_tr("mode_analysis_tip", "Разбор (Ctrl+1)", "Analysis (Ctrl+1)"),
+            "sync": self._safe_tr("mode_sync_tip", "Синхронизация MP3 (Ctrl+2)", "MP3 sync (Ctrl+2)"),
+            "training": self._safe_tr("mode_training_tip", "Тренировка (Ctrl+3)", "Training (Ctrl+3)"),
+        }
+        for key, btn in btns.items():
+            btn.setText(labels.get(key, key))
+            btn.setToolTip(tips.get(key, key))
+
+    def current_ui_mode(self) -> str:
+        """Текущий режим интерфейса: "analysis" | "sync" | "training"."""
+        mode = str(getattr(self, "ui_mode", UI_MODE_DEFAULT) or "").strip().lower()
+        return mode if mode in UI_MODES else UI_MODE_DEFAULT
+
+    def set_ui_mode(self, mode: str, save: bool = True, show_tip: bool = True) -> None:
+        """Переключает режим интерфейса (скрытие/показ по матрице docs/MODES_MATRIX.md).
+
+        Аудио-поток НЕ перезапускается: Transport / play / pause не трогаются.
+        save=False — применить без записи в settings.json (старт приложения).
+        """
+        value = str(mode or "").strip().lower()
+        if value not in UI_MODES:
+            value = UI_MODE_DEFAULT
+        changed = value != getattr(self, "ui_mode", None)
+        self.ui_mode = value
+        self._apply_ui_mode(value)
+        # C2: фокус ортогонален режимам — в фокусе карточки/мини-карта остаются скрыты
+        if getattr(self, "focus_mode", False):
+            ctrl = getattr(self, "focus_ctrl", None) or FocusController(self)
+            try:
+                ctrl.reapply()
+            except Exception:
+                pass
+        btn = (getattr(self, "_mode_buttons", None) or {}).get(value)
+        if btn is not None and not btn.isChecked():
+            btn.blockSignals(True)
+            try:
+                btn.setChecked(True)
+            finally:
+                btn.blockSignals(False)
+        if save:
+            current = ""
+            try:
+                current = str(self.storage.load_ui_mode())
+            except Exception:
+                current = ""
+            if changed or current != value:
+                try:
+                    self.storage.save_ui_mode(value)
+                except Exception:
+                    pass
+        if show_tip:
+            self._maybe_show_mode_tip(value)
+
+    def _apply_ui_mode(self, mode: str) -> None:
+        """Скрытие/показ элементов по матрице (только setVisible, без пересоздания).
+
+        НЕ трогает: minimap (волна+секции видны всегда), bottom_dock (транспорт),
+        pitch_card (в матрице ✓ во всех трёх режимах), warn_banner, capo badge,
+        режим фокуса (F11), VU-метр (его ещё нет на главном экране).
+        """
+        value = str(mode or "").strip().lower()
+        if value not in UI_MODES:
+            value = UI_MODE_DEFAULT
+        is_sync = value == "sync"
+        is_training = value == "training"
+
+        # Синхронизация MP3: панель зума, баннер и карточка MP3 — только в "sync".
+        for name in ("minimap_zoom", "sync_banner"):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setVisible(is_sync)
+        scroll = getattr(self, "minimap_scroll", None)
+        if scroll is not None and not is_sync:
+            scroll.setVisible(False)
+        mixer = getattr(self, "mixer_panel", None)
+        mp3_card = getattr(mixer, "_mp3_card", None) if mixer is not None else None
+        if mp3_card is not None:
+            mp3_card.setVisible(is_sync)
+
+        # Тренировка: шкала «Раньше / Точно / Позже» + оверлей на табах + кольца на грифе.
+        try:
+            self._set_feedback_overlays(is_training)
+        except Exception:
+            pass
+
+        # D3: карточка аккордов — только в «Разборе».
+        chord = getattr(self, "chord_diagram", None)
+        if chord is not None:
+            chord.setVisible(value == "analysis")
+
+    def _maybe_show_mode_tip(self, mode: str) -> None:
+        """Короткая подсказка (3 с) при первом переключении в режим; список — в settings.json."""
+        seen = list(getattr(self, "_ui_mode_tips_seen", None) or [])
+        if mode in seen:
+            return
+        tips = {
+            "analysis": self._safe_tr(
+                "mode_tip_analysis", "Чистый экран для разбора табов",
+                "A clean screen for reading tabs",
+            ),
+            "sync": self._safe_tr(
+                "mode_tip_sync", "В этом режиме видны пики MP3 и редактор точек синхронизации",
+                "This mode shows MP3 peaks and the sync points editor",
+            ),
+            "training": self._safe_tr(
+                "mode_tip_training", "В этом режиме программа слушает вашу игру (Feedback / Wait)",
+                "This mode listens to your playing (Feedback / Wait)",
+            ),
+        }
+        text = tips.get(mode, "")
+        btn = (getattr(self, "_mode_buttons", None) or {}).get(mode)
+        if text and btn is not None:
+            try:
+                QToolTip.showText(
+                    btn.mapToGlobal(btn.rect().bottomLeft()), text, btn, btn.rect(), 3000
+                )
+            except Exception:
+                pass
+        if mode not in seen:
+            seen.append(mode)
+        self._ui_mode_tips_seen = seen
+        try:
+            self.storage.save_ui_mode_tips_seen(seen)
+        except Exception:
+            pass
+
     # --- Меню ---
 
     def _on_show_open_menu(self) -> None:
@@ -1672,6 +1893,13 @@ class MainWindow(QMainWindow):
         a_mixer.setCheckable(True)
         a_mixer.setChecked(self.mixer_panel.isVisible())
         a_mixer.toggled.connect(self.mixer_panel.setVisible)
+
+        # Правка A: единый диалог «Аудио» (устройства, SF2-банк, калибровка входа)
+        a_audio = sound.addAction(
+            icon("settings", "#f5eee6", 16),
+            self._safe_tr("audio_settings_menu", "Аудио…", "Audio…"),
+        )
+        a_audio.triggered.connect(self._on_open_settings)
 
         sound.addSeparator()
         metro_keys = ("metro_all", "metro_bar1", "metro_off")
@@ -1873,6 +2101,8 @@ class MainWindow(QMainWindow):
             t.mp3_error.connect(self._on_mp3_error_ui)
             t.peaks_ready.connect(self._on_peaks_ready_ui)
             t.bank_error.connect(self._on_bank_error_ui)
+            # P2 (v3.0.0): SF2-банк без пресетов — трек(и) молчат
+            t.warnings_ready.connect(self._on_render_warnings_ui)
             # v3.0.0: единственный обратный сигнал сдвига MP3 — badge/панель/мини-карта
             t.mp3_offset_applied.connect(self._on_mp3_offset_applied)
         except Exception:
@@ -2012,6 +2242,79 @@ class MainWindow(QMainWindow):
             )
         )
         self.warn_banner.setVisible(True)
+
+    # --- P2 (v3.0.0): SF2-банк без пресетов — трек(и) без звука ---
+
+    WARN_AUTOHIDE_MS = 9000
+
+    def _warn_banner_text(self, items) -> str:
+        """P2: текст баннера по списку предупреждений рендера (без побочных эффектов)."""
+        preset_items = [(n, r) for n, r in items if r == "preset_not_found"]
+        if len(items) == 1:
+            name, reason = items[0]
+            if reason == "preset_not_found":
+                return self._safe_tr(
+                    "warn_preset_not_found_one",
+                    "Трек \"{0}\": пресет не найден в банке",
+                    "Track \"{0}\": preset not found in bank",
+                ).format(name)
+            return self._safe_tr(
+                "warn_silent_track",
+                "Трек \"{0}\" звучит тихо (нет пресета?)",
+                "Track \"{0}\" is silent (preset missing?)",
+            ).format(name)
+        if preset_items:
+            names = ", ".join(n for n, _ in preset_items)
+            return self._safe_tr(
+                "warn_preset_not_found_many",
+                "Треки без звука: {0}",
+                "Tracks without sound: {0}",
+            ).format(names)
+        names = ", ".join(n for n, _ in items)
+        return self._safe_tr(
+            "warn_preset_not_found_many",
+            "Треки без звука: {0}",
+            "Tracks without sound: {0}",
+        ).format(names)
+
+    def _on_render_warnings_ui(self, warnings) -> None:
+        """P2: SF2-банк без пресета — показываем существующий warn_banner на 9 сек.
+
+        Воспроизведение остальных треков не блокируется; пустой список — no-op.
+        """
+        items: list[tuple[str, str]] = []
+        try:
+            for w in warnings or ():
+                if not isinstance(w, dict):
+                    continue
+                name = str(w.get("track_name", "") or "").strip()
+                if not name:
+                    continue
+                items.append((name, str(w.get("reason", "") or "").strip()))
+        except Exception:
+            items = []
+        if not items:
+            return
+        text = self._warn_banner_text(items)
+        try:
+            self.warn_lbl.setText(text)
+            self.warn_banner.setVisible(True)
+        except Exception:
+            return
+        timer = getattr(self, "_warn_hide_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._hide_warn_banner)
+            self._warn_hide_timer = timer
+        timer.start(int(self.WARN_AUTOHIDE_MS))
+
+    def _hide_warn_banner(self) -> None:
+        """P2: автоскрытие warn_banner (одноразовый таймер, не связан с нотами)."""
+        try:
+            self.warn_banner.setVisible(False)
+        except Exception:
+            pass
 
     def _set_mp3_offset(self, ms: int) -> None:
         """v3.0.0: явный сдвиг (меню ±мс / «Сброс» / авто-подгон).
@@ -3153,25 +3456,74 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Error", str(exc))
 
+    def _play_gate(self) -> tuple[bool, str]:
+        """Правка P1a: можно ли сейчас запускать Play → (можно, текст статуса).
+
+        Play во время пересборки (смена SF2-банка, смена петли/темпа/банка нот)
+        раньше молча выходил из transport.play() — пользователь не видел ничего.
+        Здесь UI решает, что показать: ошибка сборки, «Пересборка банка…»
+        или «Подготовка звука…».
+        """
+        if self.transport is None:
+            return False, ""
+        if self.transport.is_playing:
+            return True, ""
+        preparing = self._safe_tr("status_preparing_audio", "Подготовка звука…", "Preparing audio…")
+        if getattr(self.transport, "is_rebuilding_buffer", False):
+            return False, preparing
+        if not self.transport.is_ready:
+            msg = str(getattr(self, "_bg_status_text", "") or "")
+            if msg.startswith("Ошибка") or msg.startswith("Error"):
+                return False, msg
+            if getattr(self, "_bg_preparing", False) and msg:
+                return False, msg
+            return False, preparing
+        return True, ""
+
+    def _show_rebuild_status(self) -> None:
+        """Правка P1a: после clear_cache (смена/удаление SF2-банка) — статус и опрос."""
+        self._bg_preparing = True
+        self._bg_status_text = self._safe_tr(
+            "status_rebuilding_bank", "Пересборка банка…", "Rebuilding bank…"
+        )
+        try:
+            self.pos_lbl.setText(self._bg_status_text)
+        except Exception:
+            pass
+        QTimer.singleShot(250, self._poll_bg_status)
+
     def _poll_bg_status(self) -> None:
+        preparing_txt = self._safe_tr(
+            "status_preparing_audio", "Подготовка звука…", "Preparing audio…"
+        )
         if (
             self.transport is not None
             and getattr(self.transport, "is_rebuilding_buffer", False)
             and not self._bg_status_text.startswith("Ошибка")
         ):
-            self.pos_lbl.setText("Подготовка звука…" if self.lang == "ru" else "Preparing audio…")
+            self.pos_lbl.setText(preparing_txt)
             QTimer.singleShot(200, self._poll_bg_status)
             return
-
-        self.pos_lbl.setText(self._bg_status_text)
 
         if (
             self.transport is not None
             and not self.transport.is_ready
             and not self._bg_status_text.startswith("Ошибка")
         ):
+            # Правка P1a: треки ещё собираются/пересобираются — держим статус
+            # подготовки (а не пустой/устаревший текст) и продолжаем опрос
+            self.pos_lbl.setText(self._bg_status_text or preparing_txt)
             QTimer.singleShot(250, self._poll_bg_status)
             return
+
+        # Правка P1a: пересборка закончилась — снимаем статус подготовки
+        if getattr(self, "_bg_preparing", False) and not self._bg_status_text.startswith("Ошибка"):
+            self._bg_preparing = False
+            self._bg_status_text = self._safe_tr(
+                "status_ready_to_play", "Готово — нажмите Играть", "Ready — press Play"
+            )
+
+        self.pos_lbl.setText(self._bg_status_text)
 
         if getattr(self, "_pending_play", False):
             self._pending_play = False
@@ -3440,7 +3792,13 @@ class MainWindow(QMainWindow):
         # E1/E2 (v3.0.0): AudioIn постоянный (создан в __init__), диалог только
         # запускает/останавливает захват; если audio_in почему-то нет — диалог
         # создаст свой временный.
-        dlg = SettingsDialog(self.storage, self.audio_cfg, parent=self, audio_in=self.audio_in)
+        dlg = SettingsDialog(
+            self.storage,
+            self.audio_cfg,
+            parent=self,
+            audio_in=self.audio_in,
+            audio_out=self.audio_out,
+        )
         if dlg.exec() != QDialog.Accepted:
             return
         # E1: диалог мог пересчитать input_offset_ms (Quick Ping Check)
@@ -3465,6 +3823,17 @@ class MainWindow(QMainWindow):
             self.synth.set_user_bank(dlg.installed_bank_path)
             if self.transport is not None:
                 self.transport.clear_cache()
+            # Правка P1a: рендер 151 МБ банка идёт секунды — сразу показываем статус
+            self._show_rebuild_status()
+        # Правка F (v3.0.0): банк удалён кнопкой «Убрать банк» → откат на встроенный
+        # синтез тем же путём, что и смена банка (set_user_bank(None) + сброс кэша).
+        elif getattr(dlg, "bank_removed", False):
+            if self.transport is not None:
+                self._stop_playback()
+            self.synth.set_user_bank(None)
+            if self.transport is not None:
+                self.transport.clear_cache()
+            self._show_rebuild_status()
         if dlg.selected_device:
             dev_name, api_name, _sr = dlg.selected_device
             if dev_name != self.audio_cfg.get("device_name") or api_name != self.audio_cfg.get("hostapi"):
@@ -4262,7 +4631,14 @@ class MainWindow(QMainWindow):
             self._stop_playback()
             return
         if not self.transport.is_ready:
-            self.pos_lbl.setText("Подготовка дорожек…" if self.lang == "ru" else "Preparing tracks…")
+            # Правка P1a: тот же статус подготовки, что и у основной кнопки Play
+            self._pending_play = True
+            self._bg_preparing = True
+            self._bg_status_text = self._safe_tr(
+                "status_preparing_audio", "Подготовка звука…", "Preparing audio…"
+            )
+            self.pos_lbl.setText(self._bg_status_text)
+            QTimer.singleShot(250, self._poll_bg_status)
             return
 
         cur_m = self.segments[self.current_seg_idx].get("measure_idx", 0)
@@ -4303,17 +4679,21 @@ class MainWindow(QMainWindow):
         if self.transport.is_playing:
             self._stop_playback()
         else:
-            if not self.transport.is_ready:
-                msg = self._bg_status_text if getattr(self, "_bg_status_text", "") else ""
-                if msg.startswith("Ошибка") or msg.startswith("Error"):
-                    self.pos_lbl.setText(msg)
-                else:
-                    self.pos_lbl.setText("Подготовка дорожек…" if self.lang == "ru" else "Preparing tracks…")
-                return
-            if getattr(self.transport, "is_rebuilding_buffer", False):
+            # Правка P1a: Play во время пересборки (смена SF2-банка, петли, темпа)
+            # больше не «глотается» молча: показываем статус и стартуем сами,
+            # когда транспорт станет готов (см. _poll_bg_status).
+            can_play, gate_msg = self._play_gate()
+            if not can_play:
+                if gate_msg:
+                    self.pos_lbl.setText(gate_msg)
+                if not gate_msg:
+                    return
+                if gate_msg.startswith("Ошибка") or gate_msg.startswith("Error"):
+                    return
                 self._pending_play = True
-                self.pos_lbl.setText("Подготовка звука…" if self.lang == "ru" else "Preparing audio…")
-                QTimer.singleShot(200, self._poll_bg_status)
+                self._bg_preparing = True
+                self._bg_status_text = gate_msg
+                QTimer.singleShot(250, self._poll_bg_status)
                 return
             self._apply_transport_settings()
             cur_b = self.beat_offsets[self.current_seg_idx] if self.beat_offsets else 0.0
@@ -4407,11 +4787,12 @@ class MainWindow(QMainWindow):
         return ctrl.exit()
 
     def _set_focus_mode(self, enabled: bool) -> None:
-        """B5.5: нижний док скрывается/показывается через setVisible (= hide/show).
+        """C2 (вариант A): транспорт остаётся, скрываются мини-карта и карточки.
 
-        Виджеты и layout не пересоздаются, геометрия и состояние окна
-        (normal/maximized) не меняются — поэтому режим одинаково корректен
-        на 1366×768 и 1920×1080. Логика — в FocusController.
+        Виджеты и layout не пересоздаются (только setVisible), геометрия и состояние
+        окна (normal/maximized) не меняются — поэтому режим одинаково корректен
+        на 1366×768 и 1920×1080. При выходе видимость возвращается по текущему ui_mode.
+        Логика — в FocusController.
         """
         ctrl = getattr(self, "focus_ctrl", None) or FocusController(self)
         ctrl.set_enabled(enabled)
