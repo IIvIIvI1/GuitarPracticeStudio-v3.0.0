@@ -20,6 +20,15 @@ PRESET_NOT_FOUND = "preset_not_found"
 SILENT_TRACK = "silent_track"
 SILENT_RMS_THRESHOLD = 1e-5
 
+# Баланс громкости ударных: цель по RMS чуть выше мелодических треков (0.09),
+# потому что перкуссия «пиковая» и при равном RMS слышна тише; пики сжимаются
+# мягким лимитером (жёсткий предел пика не давал барабанам подняться — в миксе
+# они оказывались на 5…11 дБ тише гитар).
+DRUM_TARGET_RMS = 0.12
+DRUM_LIMIT_KNEE = 0.65
+DRUM_LIMIT_CEILING = 0.90
+DRUM_LIMIT_CHUNK = 262144
+
 
 def _buffer_rms(buf) -> float:
     """P2: RMS буфера трека для диагностики «трек без звука» (без копий)."""
@@ -34,6 +43,35 @@ def _buffer_rms(buf) -> float:
         return math.sqrt(acc / float(n)) if acc > 0.0 else 0.0
     except Exception:
         return 0.0
+
+
+def _soft_limit_inplace(
+    buf: np.ndarray,
+    knee: float = DRUM_LIMIT_KNEE,
+    ceiling: float = DRUM_LIMIT_CEILING,
+) -> None:
+    """Мягкий лимитер для перкуссии: ниже knee — без изменений, выше — плавно к ceiling.
+
+    Кривая y = knee + (ceiling - knee) * tanh((|x| - knee) / (ceiling - knee)) в точке
+    knee совпадает по значению и наклону с прямой y = x, поэтому тихие удары не
+    окрашиваются, а громкие пики сжимаются без «хрипа» (жёсткого среза нет).
+    Обработка идёт чанками и на месте: пик памяти — один чанк, а не весь трек.
+    """
+    if buf is None or buf.size == 0:
+        return
+    knee_f = float(knee)
+    span = float(ceiling) - knee_f
+    if span <= 1e-6:
+        return
+    frames = int(buf.shape[0])
+    for start in range(0, frames, DRUM_LIMIT_CHUNK):
+        chunk = buf[start : start + DRUM_LIMIT_CHUNK]
+        over = np.abs(chunk) > knee_f
+        if not bool(over.any()):
+            continue
+        loud = chunk[over]
+        # знак сохраняем, амплитуду сжимаем к потолку
+        chunk[over] = np.sign(loud) * (knee_f + span * np.tanh((np.abs(loud) - knee_f) / span))
 
 
 def analyze_render_warnings(tracks, program_select_results, rms_list) -> list[dict]:
@@ -515,13 +553,19 @@ class SynthEngine:
             return False
 
     def _auto_balance_track(self, tr, buf: np.ndarray) -> None:
-        """Выравнивает RMS одного мелодического трека (поэлементный расчёт, C0)."""
+        """Выравнивает RMS одного трека (поэлементный расчёт, C0).
+
+        Мелодические треки — цель по RMS (0.09) плюс жёсткий предел пика (как было).
+        Ударные — цель DRUM_TARGET_RMS (0.12: перкуссия «пиковая» и при равном RMS
+        слышна тише), а пики сжимает мягкий лимитер: раньше трек ударных вообще не
+        балансировался (ранний return), и в миксе он звучал на 5…11 дБ тише
+        остальных; жёсткий предел пика поднять их тоже не давал.
+        """
         target_rms = 0.09
         peak_limit = 0.90
         if buf is None or buf.size == 0:
             return
-        if tr.instrument_role == "drums":
-            return
+        is_drums = str(getattr(tr, "instrument_role", "") or "") == "drums"
         mono = buf.mean(axis=1) if buf.ndim == 2 else buf
         active = np.abs(mono) > 1e-4
         if int(active.sum()) < 100:
@@ -529,16 +573,20 @@ class SynthEngine:
         rms = float(np.sqrt((mono[active] ** 2).mean()))
         if rms < 1e-5:
             return
-        gain = target_rms / rms
-        peak = float(np.abs(buf).max())
-        if peak > 1e-5:
-            # не даём пику уйти выше peak_limit
-            gain = min(gain, peak_limit / peak)
+        gain = (DRUM_TARGET_RMS if is_drums else target_rms) / rms
+        if not is_drums:
+            peak = float(np.abs(buf).max())
+            if peak > 1e-5:
+                # не даём пику уйти выше peak_limit
+                gain = min(gain, peak_limit / peak)
         gain = max(0.25, min(6.0, gain))
         np.multiply(buf, float(gain), out=buf)
+        if is_drums:
+            # Барабаны: громкие удары поджимаем, тихие не трогаем.
+            _soft_limit_inplace(buf)
 
     def _auto_balance(self, buffers: dict[int, np.ndarray], song: Song) -> None:
-        """Выравнивает RMS мелодических треков к общему уровню с учётом пиков."""
+        """Выравнивает RMS треков (включая ударные) к общему уровню с учётом пиков."""
         for tr in song.tracks:
             buf = buffers.get(tr.index)
             if buf is None or buf.size == 0:
