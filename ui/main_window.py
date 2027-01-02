@@ -2,9 +2,28 @@ from __future__ import annotations
 
 import bisect
 import os
+import threading
 import time
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QActionGroup, QDesktopServices, QFont, QKeySequence, QShortcut
+from PySide6.QtCore import (
+    Property,
+    QEvent,
+    QPoint,
+    QPropertyAnimation,
+    QRect,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+)
+from PySide6.QtGui import (
+    QActionGroup,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QKeySequence,
+    QPainter,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -18,8 +37,10 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QScrollBar,
+    QSizePolicy,
     QSlider,
     QSplitter,
     QToolTip,
@@ -29,6 +50,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.audio_in import AudioIn
+from core.audio_recorder import AudioRecorder
 from core.audio_out import AudioOut
 from core.feedback_mode import FeedbackAnalyzer, expected_from_song, warmup_async
 from core.wait_guard import WaitGuard
@@ -44,6 +66,9 @@ from core.peak_envelope import (
     tab_onsets_from_segments,
 )
 from core.perf_meter import PerfMeter
+from core.export import export_to_wav
+from core.midi_input import MidiInput, match_action
+from core.time_stretch import apply_rubberband_feature_flag
 from core.sync_map import SyncMap
 from core.synth_engine import SynthEngine
 from core.tab_edits import TabEdit, TabEditStore, compute_file_sha256
@@ -55,6 +80,8 @@ from ui.icons import ensure_icon_files, icon
 from ui.settings_dialog import SettingsDialog
 from ui.song_adapter import sample_to_segment_and_beat, sections_to_minimap, track_to_view_segments
 from ui.widgets.fretboard_widget import FretboardWidget, create_fretboard
+from ui.widgets.onboarding_dialog import OnboardingDialog
+from ui.widgets.export_audio_dialog import ExportAudioDialog
 from ui.controllers import (
     CountInController,
     FocusController,
@@ -469,10 +496,78 @@ def reset_loop_bounds(measure_count: int) -> tuple[int, int]:
     return 0, total - 1
 
 
+class UiModeFadeOverlay(QWidget):
+    """v3.0.1: оверлей fade-перехода между режимами интерфейса.
+
+    Полупрозрачная заливка цвета фона (#12100e) поверх окна: alpha анимируется
+    QPropertyAnimation (свойство fadeAlpha, 0..255). Ни QGraphicsEffect, ни grab()
+    не используются — в кадре один fillRect и уже созданный QColor (0 конструкторов
+    Qt в paintEvent). Мышь не перехватывает: клики уходят в окно как обычно.
+    """
+
+    BG_COLOR = "#12100e"
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self._alpha: int = 0
+        self._color = QColor(self.BG_COLOR)
+        self.hide()
+
+    def fade_alpha(self) -> int:
+        return int(self._alpha)
+
+    def set_fade_alpha(self, value) -> None:
+        try:
+            a = int(value)
+        except (TypeError, ValueError):
+            return
+        a = 0 if a < 0 else (255 if a > 255 else a)
+        if a == self._alpha:
+            return
+        self._alpha = a
+        self.update()
+
+    fadeAlpha = Property(int, fade_alpha, set_fade_alpha)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        if self._alpha <= 0:
+            return
+        p = QPainter(self)
+        self._color.setAlpha(self._alpha)
+        p.fillRect(self.rect(), self._color)
+        p.end()
+
+
 class MainWindow(QMainWindow):
+    # v3.0.1: длительность fade-перехода между режимами интерфейса (мс)
+    UI_MODE_FADE_MS = 180
+    # v3.0.1: пороги адаптивного транспорта (логические px ширины окна)
+    # 1540 — с кнопкой записи полный транспорт требует ~1499 px + поля окна
+    DOCK_COMPACT_WIDTH = 1540   # < — компактный режим (узкие отступы, часть кнопок скрыта)
+    DOCK_NARROW_WIDTH = 1200    # < — узкий режим (скрыто больше второстепенного)
+    # v3.0.1: сколько живёт тултип первого входа в режим (мс, 4–6 с)
+    MODE_TIP_MS = 5000
+
     def __init__(self, storage: AppStorage) -> None:
         super().__init__()
         self.storage = storage
+        # v3.0.1: feature flag use_pyrubberband (env GPS_RUBBERBAND=0 приоритетнее флага)
+        try:
+            apply_rubberband_feature_flag(self._feature_flag("use_pyrubberband", True))
+        except Exception:
+            pass
+        # v3.0.1: MIDI-вход (опционально; без mido/rtmidi просто выключен)
+        self._midi_input = MidiInput(self)
+        self._midi_input.midi_message.connect(self._on_midi_message)
+        self._midi_settings: dict = {}
+        try:
+            self._midi_settings = self.storage.load_midi_settings()
+        except Exception:
+            self._midi_settings = {}
         self.ex_store = ExerciseStore(storage.storage_dir)
         self.tab_edit_store = TabEditStore(storage.storage_dir)
         self._current_tab_sha256: str = ""
@@ -518,12 +613,22 @@ class MainWindow(QMainWindow):
         # v3.0.0 (шаг 2): режим интерфейса («Разбор» / «Синхронизация» / «Тренировка»)
         self.ui_mode: str = UI_MODE_DEFAULT
         self._ui_mode_tips_seen: list = []
+        # v3.0.1: fade-переход между режимами (оверлей + QPropertyAnimation, см. set_ui_mode)
+        self._ui_fade_overlay = None
+        self._ui_fade_animation = None
+        self._ui_fade_state = None
+        # v3.0.1: онбординг — экран приветствия при первом запуске (см. _maybe_show_onboarding)
+        self._onboarding_checked: bool = False
+        self._onboarding_open: bool = False
+        self._onboarding_dialog = None
 
         ensure_icon_files()
 
         self.setWindowTitle("Guitar Practice Studio")
         self.resize(1440, 860)
-        self.setMinimumSize(1120, 720)
+        # v3.0.1: 1024×600 — чтобы окно влезало на 1366×768 @125 % (1093×614 лог. px);
+        # транспорт при этом уходит в компактный/узкий режим (см. _update_bottom_dock_mode)
+        self.setMinimumSize(1024, 600)
         self.setStyleSheet(STUDIO_QSS)
 
         self.audio_cfg = self.storage.load_audio_settings()
@@ -650,6 +755,10 @@ class MainWindow(QMainWindow):
             self.audio_in = None
             self.feedback = None
             self.wait_guard = None
+        # v3.0.1: запись входа AudioIn в WAV (отдельный приёмник + свой поток-писатель)
+        self._recorder = AudioRecorder(self.audio_in, self)
+        self._record_started_input = False
+        self._record_sec_shown = -1
 
         self._scrub_dir: int = 0
         self._scrub_beat: float = 0.0
@@ -679,7 +788,7 @@ class MainWindow(QMainWindow):
         for _seq, _mode in (("Ctrl+1", "analysis"), ("Ctrl+2", "sync"), ("Ctrl+3", "training")):
             _sc = QShortcut(QKeySequence(_seq), self)
             _sc.setContext(Qt.WindowShortcut)
-            _sc.activated.connect(lambda m=_mode: self.set_ui_mode(m))
+            _sc.activated.connect(lambda m=_mode: self.set_ui_mode(m, animate=True))
             self._mode_shortcuts.append(_sc)
 
         # E2 (v3.0.0): раз в 500 мс забираем результаты анализа Feedback Mode
@@ -735,6 +844,8 @@ class MainWindow(QMainWindow):
         self._check_soundfont_status()
         self._load_builtin_demo("chromatic_1234")
         QApplication.instance().installEventFilter(self)
+        # v3.0.1: MIDI-порт из settings.json — тихо, без модальных окон
+        self._open_midi_from_settings()
 
     # --- Вспомогательные методы для текста ---
 
@@ -752,6 +863,13 @@ class MainWindow(QMainWindow):
         if not val or val == key or val.startswith(key):
             return fallback_ru if self.lang == "ru" else fallback_en
         return self._clean_btn_text(val)
+
+    def _feature_flag(self, name: str, default: bool = True) -> bool:
+        """v3.0.1: значение feature flag из settings.json (ошибка чтения → default)."""
+        try:
+            return bool(self.storage.is_feature_enabled(name, default))
+        except Exception:
+            return bool(default)
 
     # --- Горячие клавиши ---
 
@@ -901,7 +1019,7 @@ class MainWindow(QMainWindow):
             _mb.setFocusPolicy(Qt.NoFocus)
             _mb.setIcon(icon(_micon, "#f5eee6", 16))
             _mb.setIconSize(QSize(16, 16))
-            _mb.clicked.connect(lambda _c=False, m=_mkey: self.set_ui_mode(m))
+            _mb.clicked.connect(lambda _c=False, m=_mkey: self.set_ui_mode(m, animate=True))
             self._mode_btn_group.addButton(_mb)
             self._mode_buttons[_mkey] = _mb
             mgl.addWidget(_mb)
@@ -1119,7 +1237,10 @@ class MainWindow(QMainWindow):
 
         # ===== Гриф =====
         # v3.0.0: GPU-рендер грифа (QOpenGLWidget) с fallback на QPainter-виджет
-        self.fretboard = create_fretboard()
+        # v3.0.1: feature flag use_opengl_fretboard (GPS_NO_OPENGL=1 всё равно приоритетнее)
+        self.fretboard = create_fretboard(
+            use_opengl=self._feature_flag("use_opengl_fretboard", True)
+        )
         self.fretboard.noteClicked.connect(self._on_fret_preview_click)
         self.fretboard.animationRequested.connect(self._ensure_anim_ticker)
         # D3: карточка аккорда (название + аппликация + тональность) слева от грифа
@@ -1211,11 +1332,24 @@ class MainWindow(QMainWindow):
         self.btn_bar_next.setIconSize(QSize(16, 16))
         self.btn_bar_next.clicked.connect(lambda: self._step_measure(1))
         n_row.addWidget(self.btn_bar_next)
+
+        # v3.0.1: запись входа (AudioIn) в WAV — рядом с Play/Stop
+        self.btn_record = QPushButton()
+        self.btn_record.setFocusPolicy(Qt.NoFocus)
+        self.btn_record.clicked.connect(self._on_record_toggle)
+        self._set_record_button_visual(False)
+        n_row.addWidget(self.btn_record)
         nl.addLayout(n_row)
 
         self.pos_lbl = QLabel()
         self.pos_lbl.setProperty("class", "Muted")
         nl.addWidget(self.pos_lbl)
+
+        # v3.0.1: индикатор записи «● MM:SS» (таймер — по мастер-тикеру 60 Гц)
+        self.record_lbl = QLabel("")
+        self.record_lbl.setStyleSheet("color: #fb7185; font-weight: bold;")
+        self.record_lbl.setVisible(False)
+        nl.addWidget(self.record_lbl)
 
         # v3.0.0: badge «±N мс» у транспорта (подписан на transport.mp3_offset_applied)
         self.mp3_badge = QLabel("")
@@ -1316,6 +1450,16 @@ class MainWindow(QMainWindow):
 
         dl.addWidget(c_tempo, 1)
         main_lay.addWidget(dock)
+
+        # v3.0.1: адаптивный транспорт — ссылки для компактного/узкого режима
+        # (только setVisible / отступы / минимумы; виджеты НЕ пересоздаются)
+        self._dock_layout = dl
+        self._dock_card_layouts = (nl, ll, tl)
+        self._dock_row_layouts = (n_row, l_row, t_row)
+        self._dock_secondary = (self.btn_b0, self.btn_half, self.btn_orig)
+        self._dock_secondary_narrow = (self.btn_clean_pass,)
+        self._dock_mode = None
+        self._update_bottom_dock_mode()
 
         # Ссылка для совместимости со старыми вызовами (если где-то ещё используется)
         self.mix_summary_lbl = self.status_info_lbl
@@ -1692,16 +1836,25 @@ class MainWindow(QMainWindow):
         mode = str(getattr(self, "ui_mode", UI_MODE_DEFAULT) or "").strip().lower()
         return mode if mode in UI_MODES else UI_MODE_DEFAULT
 
-    def set_ui_mode(self, mode: str, save: bool = True, show_tip: bool = True) -> None:
+    def set_ui_mode(self, mode: str, save: bool = True, show_tip: bool = True,
+                    animate: bool = False) -> None:
         """Переключает режим интерфейса (скрытие/показ по матрице docs/MODES_MATRIX.md).
 
         Аудио-поток НЕ перезапускается: Transport / play / pause не трогаются.
         save=False — применить без записи в settings.json (старт приложения).
+        animate=True — плавный fade-переход (UI_MODE_FADE_MS = 180 мс): передаётся
+        только из обработчиков клика/клавиш; старт приложения идёт без анимации.
         """
         value = str(mode or "").strip().lower()
         if value not in UI_MODES:
             value = UI_MODE_DEFAULT
         changed = value != getattr(self, "ui_mode", None)
+        if animate and changed:
+            try:
+                if self._start_ui_mode_fade(value, save=save, show_tip=show_tip):
+                    return
+            except Exception:
+                pass  # анимация — не причина ломать переключение режима
         self.ui_mode = value
         self._apply_ui_mode(value)
         # C2: фокус ортогонален режимам — в фокусе карточки/мини-карта остаются скрыты
@@ -1731,6 +1884,90 @@ class MainWindow(QMainWindow):
                     pass
         if show_tip:
             self._maybe_show_mode_tip(value)
+
+    def _start_ui_mode_fade(self, value: str, save: bool = True, show_tip: bool = True) -> bool:
+        """v3.0.1: запускает fade-переход в режим value (UI_MODE_FADE_MS) → True, если запущен.
+
+        Оверлей UiModeFadeOverlay (заливка цвета фона #12100e, без QGraphicsEffect и без
+        grab()) живёт один переход: 0 → 255 (старый режим гаснет), в пике — set_ui_mode
+        без анимации под оверлеем, 255 → 0 (новый режим проявляется). Один QPropertyAnimation
+        на переход, новых QTimer нет; повторное переключение снимает предыдущий оверлей.
+        Аудио не трогается: Transport / play / pause и _audio_callback не затрагиваются.
+        """
+        if not isinstance(self, QWidget) or not self.isVisible():
+            return False
+        self._stop_ui_mode_fade()
+        overlay = UiModeFadeOverlay(self)
+        overlay.setGeometry(self.rect())
+        overlay.show()
+        overlay.raise_()
+        state = {"switched": False, "value": value, "save": save, "show_tip": show_tip}
+        duration = int(self.UI_MODE_FADE_MS)
+        peak_ms = int(duration * 0.44)  # момент, когда оверлей полностью закрыл окно
+        anim = QPropertyAnimation(overlay, b"fadeAlpha", self)
+        anim.setDuration(duration)
+        anim.setKeyValues([
+            (0.0, 0),
+            (0.44, 255),
+            (0.56, 255),
+            (1.0, 0),
+        ])
+
+        def _on_value(v) -> None:
+            try:
+                overlay.setGeometry(self.rect())
+                t = int(anim.currentTime())
+            except Exception:
+                return
+            if not state["switched"] and t >= peak_ms:
+                state["switched"] = True
+                self.set_ui_mode(value, save=save, show_tip=show_tip)
+
+        anim.valueChanged.connect(_on_value)
+        anim.finished.connect(self._finish_ui_mode_fade)
+        self._ui_fade_overlay = overlay
+        self._ui_fade_animation = anim
+        self._ui_fade_state = state
+        anim.start()
+        return True
+
+    def _finish_ui_mode_fade(self) -> None:
+        """Конец fade: если переключение ещё не применилось — применить его и снять оверлей."""
+        state = getattr(self, "_ui_fade_state", None)
+        if state is not None and not state.get("switched"):
+            state["switched"] = True
+            try:
+                self.set_ui_mode(
+                    state.get("value", UI_MODE_DEFAULT),
+                    save=state.get("save", True),
+                    show_tip=state.get("show_tip", True),
+                )
+            except Exception:
+                pass
+        self._stop_ui_mode_fade()
+
+    def _stop_ui_mode_fade(self) -> None:
+        """Снимает оверлей и останавливает анимацию, НЕ применяя переключение режима."""
+        state = getattr(self, "_ui_fade_state", None)
+        if state is not None:
+            state["switched"] = True
+        anim = getattr(self, "_ui_fade_animation", None)
+        overlay = getattr(self, "_ui_fade_overlay", None)
+        self._ui_fade_state = None
+        self._ui_fade_animation = None
+        self._ui_fade_overlay = None
+        if anim is not None:
+            try:
+                anim.stop()
+                anim.deleteLater()
+            except Exception:
+                pass
+        if overlay is not None:
+            try:
+                overlay.hide()
+                overlay.deleteLater()
+            except Exception:
+                pass
 
     def _apply_ui_mode(self, mode: str) -> None:
         """Скрытие/показ элементов по матрице (только setVisible, без пересоздания).
@@ -1770,33 +2007,35 @@ class MainWindow(QMainWindow):
             chord.setVisible(value == "analysis")
 
     def _maybe_show_mode_tip(self, mode: str) -> None:
-        """Короткая подсказка (3 с) при первом переключении в режим; список — в settings.json."""
+        """Тултип при ПЕРВОМ входе в режим (MODE_TIP_MS = 5 с, один раз на режим).
+
+        Список уже показанных режимов — self._ui_mode_tips_seen (settings.json,
+        ключ ui_mode_tips_seen). Повторный вход — без тултипа. Если показать не
+        удалось (нет якоря), режим НЕ помечается — покажем при следующем входе.
+        """
         seen = list(getattr(self, "_ui_mode_tips_seen", None) or [])
         if mode in seen:
             return
         tips = {
             "analysis": self._safe_tr(
-                "mode_tip_analysis", "Чистый экран для разбора табов",
-                "A clean screen for reading tabs",
+                "mode_tip_analysis",
+                "Разбор: чистый экран — гриф, табы, транспорт. Без синхронизации и анализа игры.",
+                "Analysis: a clean screen — fretboard, tabs, transport. No sync, no playing analysis.",
             ),
             "sync": self._safe_tr(
-                "mode_tip_sync", "В этом режиме видны пики MP3 и редактор точек синхронизации",
-                "This mode shows MP3 peaks and the sync points editor",
+                "mode_tip_sync",
+                "Синхронизация MP3: привязка минусовки к табу, пики, точки синхронизации, сдвиг.",
+                "MP3 sync: bind the backing track to the tab, peaks, sync points, offset.",
             ),
             "training": self._safe_tr(
-                "mode_tip_training", "В этом режиме программа слушает вашу игру (Feedback / Wait)",
-                "This mode listens to your playing (Feedback / Wait)",
+                "mode_tip_training",
+                "Тренировка: программа слушает игру — VU, шкала «Раньше / Точно / Позже», Wait Mode.",
+                "Training: the app listens to your playing — VU, Early / On time / Late scale, Wait Mode.",
             ),
         }
         text = tips.get(mode, "")
-        btn = (getattr(self, "_mode_buttons", None) or {}).get(mode)
-        if text and btn is not None:
-            try:
-                QToolTip.showText(
-                    btn.mapToGlobal(btn.rect().bottomLeft()), text, btn, btn.rect(), 3000
-                )
-            except Exception:
-                pass
+        if not text or not self._show_mode_tip(mode, text):
+            return
         if mode not in seen:
             seen.append(mode)
         self._ui_mode_tips_seen = seen
@@ -1804,6 +2043,216 @@ class MainWindow(QMainWindow):
             self.storage.save_ui_mode_tips_seen(seen)
         except Exception:
             pass
+
+    def _show_mode_tip(self, mode: str, text: str) -> bool:
+        """Показывает QToolTip рядом с кнопкой режима в шапке; если кнопки нет/она
+        скрыта (режим фокуса, «режим новичка») — в правом верхнем углу окна."""
+        anchor = None
+        rect = QRect()
+        btn = (getattr(self, "_mode_buttons", None) or {}).get(mode)
+        if btn is not None and btn.isVisible():
+            anchor = btn.mapToGlobal(btn.rect().bottomLeft())
+            rect = btn.rect()
+        else:
+            try:
+                anchor = self.mapToGlobal(self.rect().topRight()) + QPoint(-16, 16)
+            except Exception:
+                anchor = None
+        if anchor is None:
+            return False
+        try:
+            QToolTip.showText(anchor, text, self, rect, self.MODE_TIP_MS)
+            return True
+        except Exception:
+            return False
+
+    # --- v3.0.1: экспорт в WAV (петля A-B или вся песня) ---
+
+    def _export_loop_available(self) -> bool:
+        tr = getattr(self, "transport", None)
+        try:
+            return bool(tr is not None and tr.export_loop_available())
+        except Exception:
+            return False
+
+    def _export_info_text(self, mode: str) -> str:
+        """Строка инфо для диалога экспорта: скорость · транспонирование · длительность."""
+        tr = getattr(self, "transport", None)
+        if tr is None or self.song_handle is None:
+            return ""
+        try:
+            song = self.song_handle.get_song()
+            total = int(song.total_samples())
+            sr = int(getattr(self.audio_out, "sample_rate", 48000) or 48000)
+            if mode == "loop" and tr.export_loop_available() and tr.loop is not None:
+                span = max(0, int(tr.loop.end_sample) - int(tr.loop.start_sample))
+                spd = float(getattr(tr.loop, "speed_factor", tr.current_speed_factor) or 1.0)
+            else:
+                span = total
+                spd = float(tr.current_speed_factor)
+            pitch = int(tr.pitch_semitones)
+            ratio = 2.0 ** (pitch / 12.0) if pitch else 1.0
+            dur = (span / max(1e-6, spd * ratio)) / float(sr)
+            tpl = self._safe_tr(
+                "export_info_line",
+                "Скорость: {speed}x · Транспонирование: {pitch} · Длительность: {duration} с",
+                "Speed: {speed}x · Transpose: {pitch} · Duration: {duration} s",
+            )
+            return tpl.format(speed=f"{spd:.2f}", pitch=f"{pitch:+d}", duration=f"{dur:.1f}")
+        except Exception:
+            return ""
+
+    def _export_default_name(self, loop_ok: bool) -> str:
+        base = ""
+        try:
+            if self.current_tab_path:
+                base = os.path.splitext(os.path.basename(self.current_tab_path))[0]
+        except Exception:
+            base = ""
+        if not base:
+            base = "gps_export"
+        return f"{base}{'_loop' if loop_ok else '_song'}.wav"
+
+    def _on_export_audio(self) -> None:
+        """v3.0.1: «Экспортировать в WAV…» — петля A-B или вся песня (PCM16, 48 кГц)."""
+        tr = getattr(self, "transport", None)
+        title = self._safe_tr("export_dialog_title", "Экспорт в WAV", "Export to WAV")
+        if tr is None or self.song_handle is None:
+            QMessageBox.warning(
+                self, title,
+                self._safe_tr(
+                    "export_error_no_buffer", "Нет данных для экспорта", "Nothing to export"
+                ),
+            )
+            return
+        loop_ok = self._export_loop_available()
+        dlg = ExportAudioDialog(
+            loop_available=loop_ok,
+            info_provider=self._export_info_text,
+            suggested_name=self._export_default_name(loop_ok),
+            lang=self.lang,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+        path = dlg.selected_path()
+        if not path:
+            return
+        self._start_export_audio(dlg.selected_mode(), path)
+
+    def _export_audio_now(self, mode: str, path: str, is_cancelled=None, on_progress=None):
+        """Синхронный шаг экспорта: буфер из Transport → WAV. → (ok, meta, error)."""
+        tr = getattr(self, "transport", None)
+        if tr is None:
+            return False, {}, "no_song"
+        buf, meta = tr.get_export_buffer(mode)
+        meta = dict(meta or {})
+        if buf is None:
+            return False, meta, str(meta.get("error") or "no_buffer")
+        try:
+            ok = bool(
+                export_to_wav(
+                    path, buf, 48000, "PCM_16",
+                    is_cancelled=is_cancelled, on_progress=on_progress,
+                )
+            )
+        except Exception:
+            return False, meta, "write"
+        return ok, meta, ("" if ok else "cancelled")
+
+    def _start_export_audio(self, mode: str, path: str) -> None:
+        """Фоновый экспорт (отдельный поток) + QProgressDialog с отменой."""
+        state = {"ok": None, "error": "", "meta": {}, "progress": 0.0, "cancel": False}
+        title = self._safe_tr("export_dialog_title", "Экспорт в WAV", "Export to WAV")
+        prog = QProgressDialog(
+            self._safe_tr("export_progress", "Экспорт…", "Exporting…"),
+            self._safe_tr("export_cancel", "Отмена", "Cancel"),
+            0, 100, self,
+        )
+        prog.setWindowTitle(title)
+        prog.setWindowModality(Qt.WindowModal)
+        prog.setMinimumDuration(0)
+        prog.setAutoClose(False)
+        prog.setAutoReset(False)
+        prog.setValue(0)
+        prog.canceled.connect(lambda: state.__setitem__("cancel", True))
+
+        def _work() -> None:
+            try:
+                ok, meta, err = self._export_audio_now(
+                    mode, path,
+                    is_cancelled=lambda: state["cancel"],
+                    on_progress=lambda f: state.__setitem__("progress", float(f)),
+                )
+            except Exception:
+                ok, meta, err = False, {}, "write"
+            state["ok"] = bool(ok)
+            state["meta"] = meta
+            state["error"] = err
+
+        threading.Thread(target=_work, daemon=True, name="ExportWav").start()
+
+        timer = QTimer(self)
+        timer.setInterval(60)
+
+        def _poll() -> None:
+            if state["ok"] is None:
+                try:
+                    prog.setValue(int(max(0, min(99, state["progress"] * 100))))
+                except Exception:
+                    pass
+                return
+            timer.stop()
+            try:
+                timer.deleteLater()
+            except Exception:
+                pass
+            try:
+                prog.reset()
+                prog.close()
+            except Exception:
+                pass
+            self._finish_export_audio(path, state)
+
+        timer.timeout.connect(_poll)
+        timer.start()
+
+    def _finish_export_audio(self, path: str, state: dict) -> None:
+        """Итог экспорта: сообщение о сохранении / отмене / ошибке."""
+        title = self._safe_tr("export_dialog_title", "Экспорт в WAV", "Export to WAV")
+        if state.get("ok"):
+            meta = state.get("meta") or {}
+            dur = float(meta.get("duration_sec", 0.0) or 0.0)
+            tpl = self._safe_tr(
+                "export_done", "Файл сохранён: {path} ({duration} с)",
+                "Saved: {path} ({duration} s)",
+            )
+            QMessageBox.information(self, title, tpl.format(path=path, duration=f"{dur:.1f}"))
+            return
+        err = str(state.get("error") or "")
+        if err == "cancelled":
+            QMessageBox.information(
+                self, title,
+                self._safe_tr("export_error_cancelled", "Экспорт отменён", "Export cancelled"),
+            )
+        elif err in (
+            "no_song", "no_loop", "no_buffers", "no_buffer", "build_in_progress", "build_failed",
+        ):
+            QMessageBox.warning(
+                self, title,
+                self._safe_tr(
+                    "export_error_no_buffer",
+                    "Нет данных для экспорта: буфер ещё не готов или петля не задана",
+                    "Nothing to export: the buffer is not ready or no loop is set",
+                ),
+            )
+        else:
+            QMessageBox.warning(
+                self, title,
+                self._safe_tr(
+                    "export_error_write", "Не удалось записать файл", "Could not write the file"
+                ),
+            )
 
     # --- Меню ---
 
@@ -1992,6 +2441,14 @@ class MainWindow(QMainWindow):
         # --- Верхний уровень 4: «Вид» (фокус, зум мини-карты, скроллбар, режим новичка) ---
         menu.addSeparator()
         menu_ctrl.build_view_submenu(menu, simple=beginner)
+
+        # v3.0.1: экспорт в WAV (петля A-B или вся песня в текущем темпе/строе)
+        menu.addSeparator()
+        a_export = menu.addAction(
+            icon("download", "#f5eee6", 16),
+            self._safe_tr("export_menu", "Экспортировать в WAV…", "Export to WAV…"),
+        )
+        a_export.triggered.connect(self._on_export_audio)
 
         menu.exec(self.btn_audio_menu.mapToGlobal(self.btn_audio_menu.rect().bottomLeft()))
 
@@ -3798,6 +4255,7 @@ class MainWindow(QMainWindow):
             parent=self,
             audio_in=self.audio_in,
             audio_out=self.audio_out,
+            midi_input=self._midi_input,
         )
         if dlg.exec() != QDialog.Accepted:
             return
@@ -4663,6 +5121,174 @@ class MainWindow(QMainWindow):
 
     # --- Play/Stop ---
 
+    # --- v3.0.1: запись входа (AudioIn) в WAV ---
+
+    def _record_default_name(self) -> str:
+        base = ""
+        try:
+            if self.current_tab_path:
+                base = os.path.splitext(os.path.basename(self.current_tab_path))[0]
+        except Exception:
+            base = ""
+        if not base:
+            base = "gps"
+        suffix = self._safe_tr("record_default_name_suffix", "_recording", "_recording")
+        return f"{base}{suffix}.wav"
+
+    def _record_button_text(self, recording: bool) -> str:
+        """Текст кнопки записи: в компактном/узком транспорте — только иконка (место)."""
+        if str(getattr(self, "_dock_mode", "full") or "full") in ("compact", "narrow"):
+            return ""
+        if recording:
+            return self._safe_tr("record_button_stop", "Стоп", "Stop")
+        return self._safe_tr("record_button_start", "Записать", "Record")
+
+    def _set_record_button_visual(self, recording: bool) -> None:
+        """Кнопка записи: «Записать» (красный кружок) ↔ «Стоп» (красный квадрат)."""
+        btn = getattr(self, "btn_record", None)
+        if btn is None:
+            return
+        if recording:
+            btn.setText(self._record_button_text(True))
+            btn.setIcon(icon("square", "#fb7185", 16))
+            btn.setToolTip(self._safe_tr("record_button_stop", "Стоп", "Stop"))
+        else:
+            btn.setText(self._record_button_text(False))
+            btn.setIcon(icon("circle", "#fb7185", 16))
+            btn.setToolTip(self._safe_tr("record_button_start", "Записать", "Record"))
+        btn.setIconSize(QSize(16, 16))
+        btn.setStyle(btn.style())
+        lbl = getattr(self, "record_lbl", None)
+        if lbl is not None:
+            if recording:
+                lbl.setVisible(True)
+            else:
+                lbl.setText("")
+                lbl.setVisible(False)
+        self._record_sec_shown = -1
+        try:
+            self._sync_ui_timer()
+        except Exception:
+            pass
+
+    def _update_record_ui(self, now: float) -> None:
+        """Таймер записи «● MM:SS» — по мастер-тикеру 60 Гц (текст меняется раз в секунду)."""
+        rec = getattr(self, "_recorder", None)
+        lbl = getattr(self, "record_lbl", None)
+        if rec is None or lbl is None or not rec.is_recording():
+            return
+        sec = int(rec.elapsed_seconds())
+        if sec == getattr(self, "_record_sec_shown", -1):
+            return
+        self._record_sec_shown = sec
+        mm, ss = divmod(max(0, sec), 60)
+        tpl = self._safe_tr("record_timer_format", "{mm}:{ss}", "{mm}:{ss}")
+        lbl.setText("● " + tpl.format(mm=f"{mm:02d}", ss=f"{ss:02d}"))
+
+    def _on_record_toggle(self) -> None:
+        """v3.0.1: «Записать» / «Стоп» — запись микрофона (AudioIn) в WAV (PCM16, 48 кГц)."""
+        rec = getattr(self, "_recorder", None)
+        if rec is None:
+            return
+        title = self._safe_tr("record_dialog_title", "Запись", "Record")
+        no_input_txt = self._safe_tr(
+            "record_error_no_input",
+            "Микрофон не настроен. Откройте настройки → Вход (AudioIn / микрофон).",
+            "Microphone is not configured. Open Settings → Input (AudioIn / microphone).",
+        )
+        write_err_txt = self._safe_tr(
+            "record_error_write", "Не удалось записать файл", "Could not write the file"
+        )
+        if rec.is_recording():
+            path = rec.stop()
+            self._set_record_button_visual(False)
+            ai = getattr(self, "audio_in", None)
+            if (
+                path
+                and ai is not None
+                and getattr(self, "_record_started_input", False)
+                and not getattr(self, "feedback_enabled", False)
+            ):
+                try:
+                    ai.stop()
+                except Exception:
+                    pass
+            self._record_started_input = False
+            if path:
+                dur = rec.duration_seconds()
+                tpl = self._safe_tr(
+                    "record_saved", "Запись сохранена: {path} ({duration} с)",
+                    "Recording saved: {path} ({duration} s)",
+                )
+                QMessageBox.information(self, title, tpl.format(path=path, duration=f"{dur:.1f}"))
+            else:
+                QMessageBox.warning(self, title, write_err_txt)
+            return
+
+        ai = getattr(self, "audio_in", None)
+        if ai is None:
+            QMessageBox.warning(self, title, no_input_txt)
+            return
+        was_running = bool(getattr(ai, "is_running", False))
+        if not was_running:
+            try:
+                ai.start()
+            except Exception:
+                pass
+        if not getattr(ai, "is_running", False):
+            QMessageBox.warning(self, title, no_input_txt)
+            return
+        path, _sel = QFileDialog.getSaveFileName(
+            self,
+            title,
+            self._record_default_name(),
+            self._safe_tr("record_file_filter_wav", "WAV (*.wav)", "WAV (*.wav)"),
+        )
+        if not path:
+            return
+        if not str(path).lower().endswith(".wav"):
+            path = str(path) + ".wav"
+        if not rec.start(path):
+            QMessageBox.warning(self, title, write_err_txt)
+            return
+        self._record_started_input = not was_running
+        self._set_record_button_visual(True)
+
+    # --- v3.0.1: MIDI-вход (CC 64 → play/pause, Note On 60 → stop) ---
+
+    def _open_midi_from_settings(self) -> bool:
+        """Открывает MIDI-порт по настройкам (тихо: ошибка — в консоль, не в модальное окно)."""
+        try:
+            self._midi_settings = self.storage.load_midi_settings()
+        except Exception:
+            self._midi_settings = getattr(self, "_midi_settings", {}) or {}
+        mi = getattr(self, "_midi_input", None)
+        if mi is None:
+            return False
+        try:
+            mi.close_device()
+        except Exception:
+            pass
+        cfg = self._midi_settings or {}
+        if not cfg.get("enabled"):
+            return False
+        device = str(cfg.get("device") or "").strip()
+        if not device:
+            return False
+        try:
+            return bool(mi.open_device(device))
+        except Exception:
+            return False
+
+    def _on_midi_message(self, msg_type: str, channel: int, data1: int, data2: int) -> None:
+        """MIDI-сообщение → действие (маппинг из settings.json, по умолчанию CC64/Note 60)."""
+        mapping = (getattr(self, "_midi_settings", None) or {}).get("mapping")
+        action = match_action(msg_type, channel, data1, data2, mapping)
+        if action == "play_pause":
+            self._on_toggle_play()
+        elif action == "stop":
+            self._stop_playback()
+
     def _on_toggle_play(self) -> None:
         if self.transport is None:
             return
@@ -4744,7 +5370,9 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "fretboard"):
             return
         playing = self.transport is not None and self.transport.is_playing
-        need = playing or self.fretboard.has_active_animation()
+        rec = getattr(self, "_recorder", None)
+        recording = bool(rec is not None and rec.is_recording())
+        need = playing or self.fretboard.has_active_animation() or recording
         if need and self._can_tick_ui():
             if not self._ui_timer.isActive():
                 self._ui_timer.start()
@@ -4805,9 +5433,135 @@ class MainWindow(QMainWindow):
             else:
                 self._on_window_restored()
 
+    # --- v3.0.1: адаптивный нижний док (транспорт) ---
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_bottom_dock_mode()
+
+    def _update_bottom_dock_mode(self) -> None:
+        """Выбирает режим транспорта по ширине окна (логические px).
+
+        ≥ DOCK_COMPACT_WIDTH — «full» (как раньше), < DOCK_COMPACT_WIDTH — «compact»,
+        < DOCK_NARROW_WIDTH — «narrow». Только setVisible/отступы/минимумы,
+        виджеты не пересоздаются.
+        """
+        if getattr(self, "bottom_dock", None) is None:
+            return
+        width = int(self.width())
+        if width < self.DOCK_NARROW_WIDTH:
+            mode = "narrow"
+        elif width < self.DOCK_COMPACT_WIDTH:
+            mode = "compact"
+        else:
+            mode = "full"
+        self._apply_bottom_dock_mode(mode)
+
+    def _apply_bottom_dock_mode(self, mode: str) -> None:
+        """Применяет режим транспорта: отступы, зазоры, ширины, видимость кнопок."""
+        if mode == getattr(self, "_dock_mode", None):
+            return
+        self._dock_mode = mode
+        compact = mode in ("compact", "narrow")
+        narrow = mode == "narrow"
+
+        dock_lay = getattr(self, "_dock_layout", None)
+        if dock_lay is not None:
+            dock_lay.setContentsMargins(*((4, 4, 4, 4) if compact else (10, 6, 10, 6)))
+            dock_lay.setSpacing(4 if compact else 10)
+        for lay in getattr(self, "_dock_card_layouts", ()):
+            lay.setContentsMargins(
+                *((3, 3, 3, 3) if narrow else ((4, 4, 4, 4) if compact else (8, 6, 8, 6)))
+            )
+            lay.setSpacing(2 if compact else 4)
+        for row in getattr(self, "_dock_row_layouts", ()):
+            row.setSpacing(2 if narrow else (3 if compact else 5))
+
+        # Второстепенные кнопки: в компактном — «в начало», «½», «Ориг.»
+        for btn in getattr(self, "_dock_secondary", ()):
+            btn.setVisible(not compact)
+        # В узком — ещё «Чистый проход» (Loop A/B, «Весь трек», темп и Play остаются)
+        for btn in getattr(self, "_dock_secondary_narrow", ()):
+            btn.setVisible(not narrow)
+
+        # Длинные подписи не должны раздувать минимальную ширину карточек
+        pos = getattr(self, "pos_lbl", None)
+        if pos is not None:
+            pos.setSizePolicy(
+                QSizePolicy.Ignored if compact else QSizePolicy.Preferred,
+                QSizePolicy.Preferred,
+            )
+        speed = getattr(self, "speed_lbl", None)
+        if speed is not None:
+            speed.setMinimumWidth(96 if narrow else (120 if compact else 165))
+        # v3.0.1: кнопка записи в компактном/узком режиме — только иконка (экономия ширины)
+        try:
+            rec = getattr(self, "_recorder", None)
+            self._set_record_button_visual(bool(rec is not None and rec.is_recording()))
+        except Exception:
+            pass
+        try:
+            self.bottom_dock.updateGeometry()
+        except Exception:
+            pass
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._on_window_restored()
+        # v3.0.1: экран приветствия — один раз за запуск, когда окно уже показано
+        if not getattr(self, "_onboarding_checked", False):
+            self._onboarding_checked = True
+            QTimer.singleShot(0, self._maybe_show_onboarding)
+
+    # --- v3.0.1: онбординг (экран приветствия при первом запуске) ---
+
+    def _maybe_show_onboarding(self, force: bool = False) -> bool:
+        """Показывает экран приветствия, если он ещё не пройден (или force=True).
+
+        Диалог window-modal без вложенного event loop: open() + сигнал finished
+        (_on_onboarding_finished сохраняет флаг onboarding_done). Закрытие по «Начать»
+        с отмеченным чекбоксом «Больше не показывать» → onboarding_done = True;
+        чекбокс снят → False (покажем при следующем запуске); Esc/крестик флаг не
+        меняет. Возвращает True, если диалог был показан.
+        """
+        if getattr(self, "_onboarding_open", False):
+            return False
+        if not force:
+            try:
+                if self.storage.load_onboarding_done():
+                    return False
+            except Exception:
+                pass
+        try:
+            dlg = OnboardingDialog(lang=self.lang, parent=self)
+        except Exception:
+            return False
+        self._onboarding_open = True
+        self._onboarding_dialog = dlg
+        try:
+            dlg.finished.connect(self._on_onboarding_finished)
+            dlg.open()
+        except Exception:
+            self._onboarding_open = False
+            self._onboarding_dialog = None
+            return False
+        return True
+
+    def _on_onboarding_finished(self, result: int) -> None:
+        """Закрытие экрана приветствия: «Начать» (Accepted) → сохранить onboarding_done."""
+        dlg = getattr(self, "_onboarding_dialog", None)
+        self._onboarding_dialog = None
+        self._onboarding_open = False
+        if dlg is not None and int(result) == int(QDialog.Accepted):
+            try:
+                self.storage.save_onboarding_done(bool(dlg.dont_ask_checked()))
+            except Exception:
+                pass
+        if dlg is not None:
+            try:
+                dlg.deleteLater()
+            except Exception:
+                pass
 
     def hideEvent(self, event) -> None:
         super().hideEvent(event)
@@ -4815,6 +5569,8 @@ class MainWindow(QMainWindow):
 
     def _on_ui_tick(self) -> None:
         now = time.perf_counter()
+        # v3.0.1: таймер записи входа (● MM:SS) — по тому же мастер-тикеру 60 Гц
+        self._update_record_ui(now)
         if self.transport is None or not self.transport.is_playing:
             # Холостой тик (идут только анимации): _stop_playback только если UI ещё в режиме Play
             if self._play_ui_active:
@@ -5425,6 +6181,20 @@ class MainWindow(QMainWindow):
         if audio_in is not None:
             try:
                 audio_in.shutdown()
+            except Exception:
+                pass
+        # v3.0.1: закрытие окна — отменяем незавершённую запись (без «битого» WAV)
+        rec = getattr(self, "_recorder", None)
+        if rec is not None:
+            try:
+                rec.cancel()
+            except Exception:
+                pass
+        # v3.0.1: закрытие окна — отпускаем MIDI-порт
+        midi_in = getattr(self, "_midi_input", None)
+        if midi_in is not None:
+            try:
+                midi_in.close_device()
             except Exception:
                 pass
         self.perf.flush()

@@ -314,6 +314,29 @@ class AudioIn:
         self._ping_prev_above = False
         self._ping_last_onset = -1e9
 
+        # v3.0.1: приёмники готового потока 48 кГц (запись входа / AudioRecorder).
+        # Вызываются из РАБОЧЕГО потока (_drain_ring), не из аудио-колбэка.
+        self._taps: list = []
+        self._taps_lock = threading.Lock()
+
+    # --- v3.0.1: точки интеграции для записи входа ---
+
+    def add_tap(self, fn) -> None:
+        """Добавляет приёмник потока 48 кГц (моно, float32) — зовётся в рабочем потоке."""
+        if not callable(fn):
+            return
+        with self._taps_lock:
+            if fn not in self._taps:
+                self._taps.append(fn)
+
+    def remove_tap(self, fn) -> None:
+        """Убирает приёмник, добавленный add_tap (идемпотентно)."""
+        with self._taps_lock:
+            try:
+                self._taps.remove(fn)
+            except ValueError:
+                pass
+
     # --- свойства ---
 
     @property
@@ -594,6 +617,14 @@ class AudioIn:
                 np.copyto(self._pcm48[0:rest48], data[first48:take])
             self._pcm48_w = (w + take) % cap48
             self._pcm48_frames = min(cap48, self._pcm48_frames + take)
+
+            # v3.0.1: приёмники записи (AudioRecorder) — рабочий поток, не аудио-колбэк
+            if self._taps:
+                for _tap in tuple(self._taps):
+                    try:
+                        _tap(data)
+                    except Exception:
+                        pass
 
             acc = float(np.dot(data, data))
             rms = math.sqrt(acc / float(data.shape[0])) if acc > 0.0 else 0.0

@@ -8,6 +8,8 @@ import sounddevice as sd
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -17,8 +19,10 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSlider,
     QVBoxLayout,
+    QWidget,
 )
 
 from core.audio_in import (
@@ -69,9 +73,19 @@ class SettingsDialog(QDialog):
         parent=None,
         audio_in: AudioIn | None = None,
         audio_out=None,
+        midi_input=None,
     ) -> None:
         super().__init__(parent)
         self.storage = storage
+        # v3.0.1: MIDI-вход (если не передан — создаём свой только для списка устройств)
+        self.midi_input = midi_input
+        if self.midi_input is None:
+            try:
+                from core.midi_input import MidiInput as _MidiInput
+
+                self.midi_input = _MidiInput()
+            except Exception:
+                self.midi_input = None
         self.lang = self._read_lang()
         self.current_cfg = dict(current_cfg)
         # Правка E: AudioOut нужен только для показа задержки вывода (hw_latency_samples)
@@ -179,9 +193,20 @@ class SettingsDialog(QDialog):
         return row
 
     def _build_ui(self) -> None:
-        lay = QVBoxLayout(self)
+        # v3.0.1: контент в QScrollArea — диалог не выше экрана (секций стало больше)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(6)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget()
+        lay = QVBoxLayout(content)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(14)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
 
         # Секция 1: Аудиовыход
         card_audio = QFrame()
@@ -478,7 +503,131 @@ class SettingsDialog(QDialog):
         tl.addWidget(self.latency_lbl)
         lay.addWidget(card_out_test)
 
+        # v3.0.1: секция «Дополнительно» — feature flags (вступают в силу после перезапуска)
+        card_extra = QFrame()
+        card_extra.setProperty("class", "Card")
+        el = QVBoxLayout(card_extra)
+        el.setContentsMargins(14, 12, 14, 12)
+        el.setSpacing(6)
+        el.addLayout(
+            self._section_header(
+                "sliders",
+                self._tr("settings_feature_section", "Дополнительно", "Advanced"),
+            )
+        )
+        flags = self.storage.load_feature_flags()
+
+        self.chk_opengl = QCheckBox(
+            self._tr(
+                "settings_feature_opengl",
+                "OpenGL-рендер грифа (быстрее, рекомендуется)",
+                "OpenGL fretboard rendering (faster, recommended)",
+            )
+        )
+        self.chk_opengl.setChecked(bool(flags.get("use_opengl_fretboard", True)))
+        el.addWidget(self.chk_opengl)
+        lbl_opengl_hint = QLabel(
+            self._tr(
+                "settings_feature_opengl_hint",
+                "Снятый флажок — софтверный рендер грифа: медленнее, но совместимее.",
+                "Unchecked — software fretboard rendering: slower but more compatible.",
+            )
+        )
+        lbl_opengl_hint.setProperty("class", "Muted")
+        lbl_opengl_hint.setWordWrap(True)
+        el.addWidget(lbl_opengl_hint)
+
+        self.chk_rubberband = QCheckBox(
+            self._tr(
+                "settings_feature_rubberband",
+                "Rubber Band для замедления (качественнее, рекомендуется)",
+                "Rubber Band time-stretch (better quality, recommended)",
+            )
+        )
+        self.chk_rubberband.setChecked(bool(flags.get("use_pyrubberband", True)))
+        el.addWidget(self.chk_rubberband)
+        lbl_rb_hint = QLabel(
+            self._tr(
+                "settings_feature_rubberband_hint",
+                "Снятый флажок — замедление через WSOLA (audiotsm): проще, но грубее по звуку.",
+                "Unchecked — WSOLA (audiotsm) stretching: simpler but rougher sound.",
+            )
+        )
+        lbl_rb_hint.setProperty("class", "Muted")
+        lbl_rb_hint.setWordWrap(True)
+        el.addWidget(lbl_rb_hint)
+
+        lbl_restart = QLabel(
+            self._tr(
+                "settings_feature_restart_hint",
+                "Изменения вступают в силу после перезапуска приложения.",
+                "Changes take effect after restarting the app.",
+            )
+        )
+        lbl_restart.setProperty("class", "Muted")
+        el.addWidget(lbl_restart)
+        lay.addWidget(card_extra)
+
+        # v3.0.1: секция «MIDI-вход» (педаль сустейна → play/pause, нота C4 → stop)
+        from core.midi_input import HAS_MIDO
+
+        card_midi = QFrame()
+        card_midi.setProperty("class", "Card")
+        ml2 = QVBoxLayout(card_midi)
+        ml2.setContentsMargins(14, 12, 14, 12)
+        ml2.setSpacing(6)
+        ml2.addLayout(
+            self._section_header(
+                "music",
+                self._tr("settings_midi_section", "MIDI-вход", "MIDI input"),
+            )
+        )
+        midi_cfg = self.storage.load_midi_settings()
+        self.chk_midi = QCheckBox(
+            self._tr("settings_midi_enable", "Включить MIDI-вход", "Enable MIDI input")
+        )
+        self.chk_midi.setChecked(bool(midi_cfg.get("enabled", False)))
+        self.chk_midi.setEnabled(bool(HAS_MIDO))
+        ml2.addWidget(self.chk_midi)
+
+        midi_row = QHBoxLayout()
+        midi_row.setSpacing(8)
+        self.midi_combo = QComboBox()
+        self.midi_combo.setAccessibleName(
+            self._tr("settings_midi_device", "Устройство MIDI", "MIDI device")
+        )
+        self._fill_midi_devices(str(midi_cfg.get("device", "") or ""))
+        self.midi_combo.setEnabled(bool(HAS_MIDO))
+        midi_row.addWidget(self.midi_combo, 1)
+        self.btn_midi_refresh = QPushButton(
+            self._tr("settings_midi_refresh", "Обновить", "Refresh")
+        )
+        self.btn_midi_refresh.setFocusPolicy(Qt.NoFocus)
+        self.btn_midi_refresh.setEnabled(bool(HAS_MIDO))
+        self.btn_midi_refresh.clicked.connect(self._on_midi_refresh)
+        midi_row.addWidget(self.btn_midi_refresh)
+        ml2.addLayout(midi_row)
+
+        if HAS_MIDO:
+            midi_hint_text = self._tr(
+                "settings_midi_hint",
+                "Педаль сустейна (CC 64) — play/pause. Нота C4 — стоп. Канал любой.",
+                "Sustain pedal (CC 64) — play/pause. Note C4 — stop. Any channel.",
+            )
+        else:
+            midi_hint_text = self._tr(
+                "settings_midi_unavailable",
+                "MIDI-библиотека не установлена (python-rtmidi)",
+                "MIDI library is not installed (python-rtmidi)",
+            )
+        lbl_midi_hint = QLabel(midi_hint_text)
+        lbl_midi_hint.setProperty("class", "Muted")
+        lbl_midi_hint.setWordWrap(True)
+        ml2.addWidget(lbl_midi_hint)
+        lay.addWidget(card_midi)
+
         bottom = QHBoxLayout()
+        bottom.setContentsMargins(18, 6, 18, 14)
         bottom.addStretch(1)
         btn_cancel = QPushButton(self._tr("settings_audio_cancel_btn", "Отмена", "Cancel"))
         btn_cancel.clicked.connect(self.reject)
@@ -487,7 +636,22 @@ class SettingsDialog(QDialog):
         btn_ok.clicked.connect(self._on_apply)
         bottom.addWidget(btn_cancel)
         bottom.addWidget(btn_ok)
-        lay.addLayout(bottom)
+        outer.addLayout(bottom)
+        self._fit_to_screen()
+
+    def _fit_to_screen(self) -> None:
+        """v3.0.1: высота/ширина диалога — не больше 90 % экрана (контент прокручивается)."""
+        try:
+            hint = self.sizeHint()
+            screen = self.screen() or QApplication.primaryScreen()
+            if screen is None:
+                return
+            avail = screen.availableGeometry()
+            max_w = max(int(self.minimumWidth()), int(avail.width() * 0.9))
+            max_h = max(360, int(avail.height() * 0.9))
+            self.resize(min(hint.width(), max_w), min(hint.height(), max_h))
+        except Exception:
+            pass
 
     # --- Правка F (v3.0.0): SF2 — путь-источник и «Убрать банк» ---
 
@@ -604,7 +768,88 @@ class SettingsDialog(QDialog):
     def _on_apply(self) -> None:
         self.selected_device = self.out_combo.currentData()
         self._save_input()
+        self._save_feature_flags()
+        self._save_midi()
         self.accept()
+
+    def _save_feature_flags(self) -> None:
+        """v3.0.1: сохраняет feature flags из секции «Дополнительно» (аддитивный ключ)."""
+        try:
+            self.storage.save_feature_flags({
+                "use_opengl_fretboard": bool(self.chk_opengl.isChecked()),
+                "use_pyrubberband": bool(self.chk_rubberband.isChecked()),
+            })
+        except Exception:
+            pass
+
+    # --- v3.0.1: MIDI-вход ---
+
+    def _fill_midi_devices(self, selected: str = "") -> None:
+        """Заполняет список MIDI-устройств; сохранённое устройство остаётся выбранным."""
+        try:
+            self.midi_combo.clear()
+            devices = []
+            if self.midi_input is not None:
+                devices = list(self.midi_input.list_devices() or [])
+            for name in devices:
+                self.midi_combo.addItem(str(name), str(name))
+            sel = str(selected or "").strip()
+            if sel:
+                idx = self.midi_combo.findData(sel)
+                if idx < 0:
+                    # устройство из настроек сейчас не подключено — показываем как есть
+                    self.midi_combo.addItem(sel, sel)
+                    idx = self.midi_combo.count() - 1
+                self.midi_combo.setCurrentIndex(idx)
+        except Exception:
+            pass
+
+    def _on_midi_refresh(self) -> None:
+        cur = ""
+        try:
+            cur = str(self.midi_combo.currentData() or "")
+        except Exception:
+            cur = ""
+        self._fill_midi_devices(cur)
+
+    def _save_midi(self) -> None:
+        """Сохраняет midi_input (enabled/device) и открывает/закрывает порт."""
+        enabled = bool(self.chk_midi.isChecked()) if hasattr(self, "chk_midi") else False
+        device = ""
+        try:
+            device = str(self.midi_combo.currentData() or self.midi_combo.currentText() or "").strip()
+        except Exception:
+            device = ""
+        cfg = {"enabled": enabled, "device": device}
+        try:
+            cfg["mapping"] = self.storage.load_midi_settings().get("mapping")
+        except Exception:
+            pass
+        try:
+            self.storage.save_midi_settings(cfg)
+        except Exception:
+            pass
+        mi = getattr(self, "midi_input", None)
+        if mi is None:
+            return
+        try:
+            if not enabled:
+                mi.close_device()
+                return
+            if not device:
+                return
+            if not mi.open_device(device):
+                QMessageBox.warning(
+                    self,
+                    self._tr("settings_midi_section", "MIDI-вход", "MIDI input"),
+                    self._tr(
+                        "settings_midi_open_error",
+                        "Не удалось открыть MIDI-устройство: {device}",
+                        "Could not open MIDI device: {device}",
+                    ).format(device=device),
+                )
+        except Exception:
+            pass
 
     # --- E1: вход AudioIn (VU-метр, Noise Gate, Quick Ping Check) ---
 

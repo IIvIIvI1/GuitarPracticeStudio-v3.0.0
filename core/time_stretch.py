@@ -174,6 +174,24 @@ def set_rubberband_enabled(enabled: bool) -> None:
     RUBBERBAND_ENABLED = bool(enabled)
 
 
+_RB_ENV_DISABLED = _RB_ENV in ("0", "false", "no", "off")
+
+
+def apply_rubberband_feature_flag(enabled: bool) -> bool:
+    """v3.0.1: применить флаг use_pyrubberband из settings.json.
+
+    Приоритет: env GPS_RUBBERBAND=0 (false/no/off) — всегда audiotsm, флаг игнорируется;
+    иначе флаг решает: True → pyrubberband (если пакет и бинарник найдены, иначе тихий
+    fallback на audiotsm), False → audiotsm WSOLA.
+    Возвращает итоговое значение RUBBERBAND_ENABLED.
+    """
+    if _RB_ENV_DISABLED:
+        set_rubberband_enabled(False)
+        return bool(RUBBERBAND_ENABLED)
+    set_rubberband_enabled(bool(enabled))
+    return bool(RUBBERBAND_ENABLED)
+
+
 def set_scipy_linear_enabled(enabled: bool) -> None:
     """Включает/выключает scipy.signal.resample_poly в resample_linear (по умолчанию выкл.)."""
     global SCIPY_LINEAR_ENABLED

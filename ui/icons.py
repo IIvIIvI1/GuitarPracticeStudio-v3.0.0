@@ -82,6 +82,8 @@ ICON_BODIES: dict[str, str] = {
     "chevron-right": '<polyline points="9 18 15 12 9 6"/>',
     "play": '<polygon points="6 3 20 12 6 21 6 3"/>',
     "square": '<rect width="18" height="18" x="3" y="3" rx="2"/>',
+    # v3.0.1: запись входа AudioIn (Lucide "circle" — «точка записи»)
+    "circle": '<circle cx="12" cy="12" r="10"/>',
     "repeat": (
         '<path d="m17 2 4 4-4 4"/>'
         '<path d="M3 11v-1a4 4 0 0 1 4-4h14"/>'

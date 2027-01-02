@@ -8,6 +8,10 @@ scipy>=1.11
 pyrubberband>=0.4
 PyGuitarPro>=0.9.3
 tinysoundfont>=0.1.0
+# v3.0.1 (MIDI-вход): опциональная зависимость — без неё MIDI просто отключён
+# (core/midi_input.py: try/except ImportError), приложение работает как раньше.
+mido>=1.3
+python-rtmidi>=1.5
 
 # --- E1 (AudioIn) / E2 (Feedback): что где -------------------------------------
 # E1 (AudioIn): новых зависимостей НЕ требуется — захват входа (USB-интерфейс /

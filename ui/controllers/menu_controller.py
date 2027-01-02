@@ -72,6 +72,13 @@ class MenuController:
         )
         a_settings.triggered.connect(win._on_open_settings)
 
+        # v3.0.1: экспорт в WAV (петля A-B или вся песня)
+        a_export = menu.addAction(
+            icon("download", "#f5eee6", 16),
+            win._safe_tr("export_menu", "Экспортировать в WAV…", "Export to WAV…"),
+        )
+        a_export.triggered.connect(win._on_export_audio)
+
         a_lang = menu.addAction(
             icon("languages", "#f5eee6", 16),
             f"Язык: {'RU → EN' if L == 'ru' else 'EN → RU'}"
@@ -204,6 +211,14 @@ class MenuController:
         a_beg.setCheckable(True)
         a_beg.setChecked(bool(getattr(win, "beginner_mode", False)))
         a_beg.triggered.connect(lambda checked: win._on_beginner_mode_toggled(bool(checked)))
+
+        # v3.0.1: повторно показать экран приветствия (онбординг), игнорируя флаг
+        view.addSeparator()
+        a_welcome = view.addAction(
+            icon("lightbulb", "#f5eee6", 16),
+            win._safe_tr("onboarding_menu_show", "Показать приветствие", "Show welcome screen"),
+        )
+        a_welcome.triggered.connect(lambda: win._maybe_show_onboarding(force=True))
         return view
 
     # --- Подменю «MP3 / оригинал» (C1–C3.4) ---

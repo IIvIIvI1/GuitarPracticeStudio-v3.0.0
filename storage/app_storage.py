@@ -249,7 +249,13 @@ class AppStorage:
             pass
 
     def load_ui_mode_tips_seen(self) -> list[str]:
-        """Режимы, для которых уже показана подсказка первого переключения."""
+        """Режимы, для которых уже показана подсказка первого переключения.
+
+        v3.0.1: миграция старых форматов ключа ui_mode_tips_seen на чтении:
+          • bool: true — считаем, что все три тултипа уже показаны, false — ни одного;
+          • dict {"analysis": true, ...} — берём режимы со значением true;
+          • list ["analysis", ...] — штатный формат (как есть).
+        """
         if not os.path.isfile(self.settings_path):
             return []
         try:
@@ -258,6 +264,10 @@ class AppStorage:
             raw = data.get("ui_mode_tips_seen", [])
         except (OSError, ValueError, TypeError, AttributeError):
             return []
+        if isinstance(raw, bool):
+            return list(UI_MODES) if raw else []
+        if isinstance(raw, dict):
+            return [m for m in UI_MODES if bool(raw.get(m))]
         if not isinstance(raw, (list, tuple)):
             return []
         seen: list[str] = []
@@ -346,6 +356,213 @@ class AppStorage:
             except Exception:
                 data = {}
         data["sync_onboarding_done"] = bool(done)
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    # --- v3.0.1: онбординг (экран приветствия при первом запуске, аддитивный ключ) ---
+
+    def load_onboarding_done(self) -> bool:
+        """True, если экран приветствия уже пройден.
+
+        Ключ onboarding_done (bool, default False). Если его нет, но в файле есть
+        старые/альтернативные имена (onboarding_shown / welcome_shown / first_run_done) —
+        читаем их (миграция на чтении, schema_version не меняется).
+        """
+        if not os.path.isfile(self.settings_path):
+            return False
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError, TypeError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        if "onboarding_done" in data:
+            return bool(data.get("onboarding_done"))
+        for legacy in ("onboarding_shown", "welcome_shown", "first_run_done"):
+            if legacy in data:
+                return bool(data.get(legacy))
+        return False
+
+    def save_onboarding_done(self, done: bool) -> None:
+        """Сохраняет только ключ onboarding_done, не затирая остальные настройки."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data["onboarding_done"] = bool(done)
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    # --- v3.0.1: feature flags (аддитивный ключ feature_flags, schema_version = 1) ---
+
+    FEATURE_FLAG_DEFAULTS: dict = {
+        "use_opengl_fretboard": True,   # гриф на QOpenGLWidget (выкл. → софтверный QPainter)
+        "use_pyrubberband": True,       # замедление петель через Rubber Band (выкл. → audiotsm WSOLA)
+        # зарезервирован под будущий C++-модуль нативного вывода; в UI не показывается
+        "use_native_audio": True,
+    }
+
+    def load_feature_flags(self) -> dict:
+        """Флаги функций: словарь name → bool, дополненный дефолтами.
+
+        Мусор не ломает чтение: не-dict в ключе → все дефолты; не-bool значение
+        конкретного флага → дефолт этого флага.
+        """
+        flags = dict(self.FEATURE_FLAG_DEFAULTS)
+        if not os.path.isfile(self.settings_path):
+            return flags
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError, TypeError):
+            return flags
+        if not isinstance(data, dict):
+            return flags
+        raw = data.get("feature_flags", {})
+        if not isinstance(raw, dict):
+            return flags
+        for key, default in self.FEATURE_FLAG_DEFAULTS.items():
+            if key in raw:
+                val = raw.get(key)
+                flags[key] = bool(val) if isinstance(val, bool) else bool(default)
+        return flags
+
+    def is_feature_enabled(self, name: str, default: bool = True) -> bool:
+        """Значение одного флага (неизвестный ключ → default)."""
+        flags = self.load_feature_flags()
+        if name in flags:
+            return bool(flags[name])
+        return bool(default)
+
+    def save_feature_flag(self, name: str, value: bool) -> None:
+        """Пишет один флаг, не затирая остальные флаги и настройки."""
+        self.save_feature_flags({name: bool(value)})
+
+    def save_feature_flags(self, flags: dict) -> None:
+        """Пишет несколько флагов (только известные ключи), не затирая остальное."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        current = data.get("feature_flags")
+        current = dict(current) if isinstance(current, dict) else {}
+        for key, val in (flags or {}).items():
+            if key in self.FEATURE_FLAG_DEFAULTS:
+                current[key] = bool(val)
+        data["feature_flags"] = current
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    # --- v3.0.1: MIDI-вход (аддитивный ключ midi_input, schema_version = 1) ---
+
+    MIDI_MSG_TYPES = ("note_on", "note_off", "control_change")
+    MIDI_DEFAULT_MAPPING: dict = {
+        "play_pause": {"type": "control_change", "channel": None, "data": 64},
+        "stop": {"type": "note_on", "channel": None, "data": 60},
+    }
+
+    def load_midi_settings(self) -> dict:
+        """Настройки MIDI-входа: {"enabled": bool, "device": str, "mapping": {...}}.
+
+        Мусор не ломает чтение: не-dict → дефолты; неизвестные/битые правила
+        маппинга отбрасываются; пустой маппинг → дефолтный.
+        """
+        cfg: dict = {
+            "enabled": False,
+            "device": "",
+            "mapping": {k: dict(v) for k, v in self.MIDI_DEFAULT_MAPPING.items()},
+        }
+        if not os.path.isfile(self.settings_path):
+            return cfg
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError, TypeError):
+            return cfg
+        if not isinstance(data, dict):
+            return cfg
+        raw = data.get("midi_input")
+        if not isinstance(raw, dict):
+            return cfg
+        raw_enabled = raw.get("enabled", False)
+        cfg["enabled"] = raw_enabled if isinstance(raw_enabled, bool) else False
+        raw_dev = raw.get("device", "")
+        cfg["device"] = raw_dev.strip() if isinstance(raw_dev, str) else ""
+        mapping = self._clean_midi_mapping(raw.get("mapping"))
+        if mapping:
+            cfg["mapping"] = mapping
+        return cfg
+
+    def _clean_midi_mapping(self, raw) -> dict:
+        """Валидация маппинга: {action: {type, channel|None, data}}; мусор отбрасывается."""
+        if not isinstance(raw, dict):
+            return {}
+        clean: dict = {}
+        for action, rule in raw.items():
+            name = str(action or "").strip()
+            if not name or not isinstance(rule, dict):
+                continue
+            mtype = str(rule.get("type", "") or "").strip().lower()
+            if mtype not in self.MIDI_MSG_TYPES:
+                continue
+            try:
+                data_val = int(rule.get("data"))
+            except (TypeError, ValueError):
+                continue
+            ch_raw = rule.get("channel")
+            if ch_raw is None:
+                ch = None
+            else:
+                try:
+                    ch = int(ch_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= ch <= 15):
+                    continue
+            clean[name] = {"type": mtype, "channel": ch, "data": data_val}
+        return clean
+
+    def save_midi_settings(self, cfg: dict) -> None:
+        """Пишет только ключ midi_input, не затирая остальные настройки."""
+        cfg = cfg if isinstance(cfg, dict) else {}
+        mapping = self._clean_midi_mapping(cfg.get("mapping"))
+        if not mapping:
+            mapping = {k: dict(v) for k, v in self.MIDI_DEFAULT_MAPPING.items()}
+        out = {
+            "enabled": bool(cfg.get("enabled", False)),
+            "device": str(cfg.get("device", "") or ""),
+            "mapping": mapping,
+        }
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data["midi_input"] = out
         try:
             with open(self.settings_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)

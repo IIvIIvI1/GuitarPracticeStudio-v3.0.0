@@ -1846,6 +1846,204 @@ class Transport:
 
         return track_bufs, metro_stretched
 
+    # --- v3.0.1: экспорт в WAV (петля A-B или вся песня в текущем темпе/строе) ---
+
+    def export_loop_available(self) -> bool:
+        """True, если задана петля A-B (часть песни, а не вся композиция)."""
+        try:
+            total = int(self.song_handle.get_song().total_samples()) if self.song_handle is not None else 0
+        except Exception:
+            total = 0
+        loop = self.loop
+        if loop is None or total <= 0:
+            return False
+        start = int(loop.start_sample)
+        end = int(loop.end_sample)
+        return 0 <= start < end and (end - start) < total
+
+    def get_export_buffer(self, mode: str = "auto") -> tuple[np.ndarray | None, dict]:
+        """Буфер для экспорта в WAV: (float32 stereo 48 кГц, meta) либо (None, meta с error).
+
+        mode: "auto" — петля A-B, если она активна, иначе вся песня;
+              "loop" — только петля A-B (нет петли → error "no_loop");
+              "song" — вся песня в текущем темпе и строе.
+        Метроном и отсчёт в экспорт НЕ попадают. Воспроизведение не прерывается:
+        метод только читает буферы и кэш петель (LoopStretchCache).
+        """
+        meta: dict = {
+            "mode": "",
+            "duration_sec": 0.0,
+            "start_sample": 0,
+            "end_sample": 0,
+            "speed": float(self.current_speed_factor),
+            "pitch": int(self._pitch_semitones),
+            "source": "",
+            "mp3_included": False,
+            "error": "",
+        }
+        want = str(mode or "auto").strip().lower()
+        if want not in ("auto", "loop", "song"):
+            want = "auto"
+        try:
+            song = self.song_handle.get_song() if self.song_handle is not None else None
+        except Exception:
+            song = None
+        if song is None:
+            meta["error"] = "no_song"
+            return None, meta
+        total = int(song.total_samples())
+        sr = self._sample_rate()
+        if total <= 0:
+            meta["error"] = "no_song"
+            return None, meta
+        if (not self._tracks_ready) or not self._track_buffers_1x:
+            meta["error"] = "build_in_progress"
+            return None, meta
+        loop_ok = self.export_loop_available()
+        if want == "auto":
+            want = "loop" if loop_ok else "song"
+        if want == "loop" and not loop_ok:
+            meta["error"] = "no_loop"
+            return None, meta
+
+        mp3_gain, mp3_on = self._export_mp3_gain()
+
+        if want == "loop":
+            loop = self.loop
+            start_s = int(loop.start_sample)
+            end_s = int(loop.end_sample)
+            spd = float(getattr(loop, "speed_factor", self.current_speed_factor) or 1.0)
+            built = self._build_loop_buffers(
+                song, start_s, end_s, spd, self._build_gen, None, allow_compute=True
+            )
+            if built is None:
+                meta["error"] = "build_failed"   # петля длиннее 30 с или вычисление отменено
+                meta["start_sample"], meta["end_sample"] = start_s, end_s
+                return None, meta
+            track_bufs, _metro, mp3_loop = built
+            mix = self._mix_export_buffers(track_bufs, self._compute_effective_gains())
+            if mix is None:
+                meta["error"] = "no_buffers"
+                return None, meta
+            if mp3_on and mp3_loop is not None:
+                self._add_mp3_to_mix(mix, mp3_loop, 1.0, 0, 1.0, mp3_gain)
+                meta["mp3_included"] = True
+            meta.update({
+                "mode": "loop",
+                "source": "loop",
+                "start_sample": start_s,
+                "end_sample": end_s,
+                "speed": spd,
+                "pitch": int(self._pitch_semitones),
+            })
+        else:
+            start_s, end_s = 0, total
+            spd = float(self.current_speed_factor)
+            ratio = self._pitch_ratio()
+            combined = max(0.10, spd * ratio)
+            track_bufs, _metro = self._slice_tracks_and_metro(
+                song, start_s, end_s, spd, allow_wsola_compute=False, pitch_ratio=ratio
+            )
+            mix = self._mix_export_buffers(track_bufs, self._compute_effective_gains())
+            if mix is None:
+                meta["error"] = "no_buffers"
+                return None, meta
+            if mp3_on and self._mp3_buf is not None:
+                slope, intercept = self._mp3_affine(sr)
+                self._add_mp3_to_mix(mix, self._mp3_buf, slope, intercept, combined, mp3_gain)
+                meta["mp3_included"] = True
+            meta.update({
+                "mode": "song",
+                "source": "song",
+                "start_sample": start_s,
+                "end_sample": end_s,
+                "speed": spd,
+                "pitch": int(self._pitch_semitones),
+            })
+        if mix is None or int(mix.shape[0]) <= 0:
+            meta["error"] = "no_buffers"
+            return None, meta
+        meta["duration_sec"] = round(float(mix.shape[0]) / float(sr), 3)
+        return mix, meta
+
+    def _export_mp3_gain(self) -> tuple[float, bool]:
+        """(gain, include) для MP3 в экспорте — из баланса/мьюта микшера."""
+        try:
+            state = getattr(self._mp3_mixer, "state", None)
+            if state is None:
+                return 0.0, False
+            if bool(getattr(state, "mp3_muted", False)):
+                return 0.0, False
+            gain = float(getattr(state, "mp3_gain", 0.85))
+            return gain, gain > 1e-4
+        except Exception:
+            return 0.0, False
+
+    def _mix_export_buffers(self, track_bufs, gains) -> np.ndarray | None:
+        """Микширует дорожки экспорта в один stereo float32 (без метронома)."""
+        bufs = [
+            b for b in (track_bufs or [])
+            if b is not None and int(getattr(b, "shape", (0,))[0]) > 0
+        ]
+        if not bufs:
+            return None
+        n = min(int(b.shape[0]) for b in bufs)
+        if n <= 0:
+            return None
+        mix = np.zeros((n, 2), dtype=np.float32)
+        for i, buf in enumerate(bufs):
+            g = float(gains[i]) if i < len(gains) else 1.0
+            if g <= 1e-4:
+                continue
+            part = buf[:n]
+            if getattr(part, "ndim", 2) == 1:
+                mix[:, 0] += part * g
+                mix[:, 1] += part * g
+            elif int(part.shape[1]) == 1:
+                mix[:, 0] += part[:, 0] * g
+                mix[:, 1] += part[:, 0] * g
+            else:
+                mix[:, :2] += np.asarray(part[:, :2], dtype=np.float32) * g
+        return mix
+
+    def _add_mp3_to_mix(self, mix, mp3_src, slope, intercept, combined, mp3_gain) -> None:
+        """Подмешивает MP3 в микс экспорта (in-place).
+
+        mp3 = intercept + tab * slope (аффинное приближение SyncMap); combined —
+        коэффициент растяжения/транспонирования (как у дорожек синтезатора:
+        resample-only, без WSOLA).
+        """
+        if mix is None or mp3_src is None or float(mp3_gain) <= 1e-4:
+            return
+        n_mix = int(mix.shape[0])
+        n_src = int(getattr(mp3_src, "shape", (0,))[0])
+        if n_mix <= 0 or n_src <= 0:
+            return
+        a0 = int(round(float(intercept)))
+        g = float(mp3_gain)
+        if abs(float(slope) - 1.0) < 1e-6 and abs(float(combined) - 1.0) < 1e-3:
+            src0 = max(0, -a0)
+            dst0 = max(0, a0)
+            k = min(n_mix - dst0, n_src - src0)
+            if k > 0:
+                mix[dst0:dst0 + k] += np.asarray(mp3_src[src0:src0 + k], dtype=np.float32) * g
+            return
+        span = max(1, int(round(n_mix * float(combined))))
+        seg = np.zeros((span, 2), dtype=np.float32)
+        src0 = max(0, -a0)
+        dst0 = max(0, a0)
+        k = min(span - dst0, n_src - src0)
+        if k > 0:
+            seg[dst0:dst0 + k] = np.asarray(mp3_src[src0:src0 + k], dtype=np.float32)
+        if abs(float(combined) - 1.0) > 1e-3:
+            try:
+                seg = resample_fast(seg, float(combined))
+            except Exception:
+                return
+        k = min(n_mix, int(seg.shape[0]))
+        if k > 0:
+            mix[:k] += seg[:k] * g
+
     # --- Пересборка буфера с защитой от повторного входа ---
 
     def _rebuild_playback_buffer_async(self, keep_pos: bool, with_preroll: bool, on_done=None) -> None:

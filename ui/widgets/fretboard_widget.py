@@ -247,10 +247,21 @@ class _FretboardScene:
         self._c_preview_fill = QColor(30, 41, 59, 210)
 
         # E2 (v3.0.0): кольца статуса Feedback Mode (диагностика, не геймплей)
+        # v3.0.1: зелёное (ok), жёлтое (early/late), красное (wrong_note), серое (missed)
         self._fb_enabled: bool = False
         self._fb_rings: list = []
         self._pen_fb_missed = QPen(QColor("#7a6f65"), 2.0)
         self._pen_fb_wrong = QPen(QColor("#fb7185"), 2.2)
+        self._pen_fb_ok = QPen(QColor("#10b981"), 2.2)
+        self._pen_fb_warn = QPen(QColor("#f59e0b"), 2.2)
+        # Готовый выбор пера по статусу (в paintEvent — только dict.get, без конструкторов)
+        self._fb_pens = {
+            "ok": self._pen_fb_ok,
+            "early": self._pen_fb_warn,
+            "late": self._pen_fb_warn,
+            "wrong_note": self._pen_fb_wrong,
+            "missed": self._pen_fb_missed,
+        }
         # E2 (v3.0.0): Wait Mode — жёлтое кольцо «следующая нота»
         self._wait_note: tuple | None = None
         self._pen_wait_note = QPen(QColor("#fbbf24"), 2.4)
@@ -489,11 +500,12 @@ class _FretboardScene:
         return bool(self._fb_enabled)
 
     def set_feedback_results(self, results) -> None:
-        """results: list[ComparisonResult]; кольца — missed (серое) и wrong_note (красное)."""
+        """results: list[ComparisonResult]; кольца — ok (зелёное), early/late (жёлтое),
+        wrong_note (красное), missed (серое). Лимит 24 кольца сохранён."""
         rings = []
         for r in results or ():
             status = str(getattr(r, "status", "") or "")
-            if status not in ("missed", "wrong_note"):
+            if status not in ("missed", "wrong_note", "ok", "early", "late"):
                 continue
             st = int(getattr(r, "string", 0) or 0)
             fr = int(getattr(r, "fret", 0) or 0)
@@ -991,7 +1003,8 @@ class _FretboardScene:
                     p.setPen(self._pen_wait_note)
                     p.drawEllipse(QPointF(mx_w, my_w), r_w, r_w)
 
-        # E2: кольца статуса Feedback Mode (missed — серое, wrong_note — красное)
+        # E2: кольца статуса Feedback Mode (v3.0.1: ok — зелёное, early/late — жёлтое,
+        # wrong_note — красное, missed — серое)
         if self._fb_enabled and self._fb_rings:
             p.setBrush(Qt.NoBrush)
             for st, fr, status in self._fb_rings:
@@ -1007,7 +1020,7 @@ class _FretboardScene:
                     mx = self._fret_x(0) + 8.0
                 my = self._string_y(st, mx)
                 r_fb = self.RADIUS * 1.35
-                p.setPen(self._pen_fb_wrong if status == "wrong_note" else self._pen_fb_missed)
+                p.setPen(self._fb_pens.get(status, self._pen_fb_missed))
                 p.drawEllipse(QPointF(mx, my), r_fb, r_fb)
 
         # Вспышка при клике мышью
@@ -1063,12 +1076,20 @@ else:  # pragma: no cover - Qt без OpenGL-виджетов
     FretboardGLWidget = None
 
 
-def create_fretboard(parent=None):
+def create_fretboard(parent=None, use_opengl=None):
     """Создаёт виджет грифа: GPU (QOpenGLWidget) или софтверный QPainter-fallback.
 
     Выбор делает opengl_supported(): проверяет платформу и реальное создание
     QOpenGLContext. Любая проблема → обычный FretboardWidget (программа работает).
+
+    v3.0.1 (feature flag use_opengl_fretboard из settings.json):
+      use_opengl=None  — решает только opengl_supported() (как раньше);
+      use_opengl=False — принудительно софтверный FretboardWidget;
+      use_opengl=True  — GL, если он реально доступен.
+    env GPS_NO_OPENGL=1 всегда приоритетнее: он проверяется внутри opengl_supported().
     """
+    if use_opengl is not None and not bool(use_opengl):
+        return FretboardWidget(parent)
     if FretboardGLWidget is not None and opengl_supported():
         try:
             return FretboardGLWidget(parent)
