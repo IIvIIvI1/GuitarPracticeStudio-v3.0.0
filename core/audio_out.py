@@ -410,7 +410,16 @@ class AudioOut:
                 s1 = s0 + take
                 # v3.0.0 (Фаза 1): мёртвая зона слайдера «Ориг» — синтезатор молчит.
                 # Только чтение bool из MixerState, без аллокаций в аудио-колбэке.
-                if mp3_mixer is not None and mp3_mixer.state.synth_muted:
+                # Задача 17: глушим синт ТОЛЬКО когда MP3 реально привязан и готов
+                # (снимок mp3_state не None — Transport публикует None без MP3).
+                # Иначе при mp3_balance=100 без MP3 оставалась одна тишина:
+                # демо-упражнение и табы без минусовки молчали (слышны были
+                # только клики отсчёта из ветки preroll).
+                if (
+                    mp3_mixer is not None
+                    and mp3_mixer.state.synth_muted
+                    and mp3_state is not None
+                ):
                     outdata[filled : filled + take].fill(0.0)
                 else:
                     self._mix_slice(outdata[filled : filled + take], s0, s1)
